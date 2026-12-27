@@ -46,6 +46,11 @@ printf 'driver /usr/local/lib/rdma/librealmlx5\n' > "$root/etc/libibverbs.d/real
 # used from build/ in a source checkout; they are not installed.
 [ -f build/realmlx5 ] || { printf '%s\n' 'Missing build/realmlx5; build first: cmake --build build' >&2; exit 1; }
 /usr/bin/install -m 755 build/realmlx5 "$root/usr/local/libexec/realmlx5/realmlx5"
+# The linker records the build directory's paths in the tool for a debugger;
+# the installed copy carries none. Stripping ends the linker's signature, so
+# it is signed again (ad hoc here, with the identity below when one is given).
+/usr/bin/strip -S "$root/usr/local/libexec/realmlx5/realmlx5"
+/usr/bin/codesign --force --sign - "$root/usr/local/libexec/realmlx5/realmlx5"
 # The userspace libraries a port of DPDK or TRex links, as a Linux package of
 # rdma-core supplies libmlx5: the DevX library and the steering engine, their
 # headers and pkg-config files, in the places the compiler already looks.
