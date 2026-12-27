@@ -1,0 +1,11 @@
+realmlx5-devx
+
+This library is licensed under the BSD 3-Clause License (LICENSE in this directory). It is part of the
+realmlx5 repository and keeps its own license, to match DPDK, which links it.
+
+It uses the driver's channel header, driver/abi/realmlx5_devx.h, which is licensed under the Apache License,
+Version 2.0 (LICENSE at the top of the repository). realmlx5 started from the MCDMA driver by Ash Hart
+(https://github.com/ashhart/MCDMA).
+
+The interface follows what DPDK's Windows mlx5 glue (drivers/common/mlx5/windows/mlx5_glue.c, BSD-3-Clause)
+asks of a DevX library. No DPDK or Mellanox code is included.

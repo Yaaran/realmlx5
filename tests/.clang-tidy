@@ -1,0 +1,4 @@
+# Tests keep their asserts in every build and include the code under test by
+# its source file on purpose.
+InheritParentConfig: true
+Checks: '-bugprone-assert-side-effect,-bugprone-suspicious-include,-bugprone-unsafe-functions'

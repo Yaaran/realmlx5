@@ -1,0 +1,20 @@
+# One format for the project's own C and C++ (tools/format.sh). The files
+# imported from rdma-core in lib/dr/src/dr and lib/dr/src/include are not
+# formatted: they stay as their authors wrote them.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 120
+AccessModifierOffset: -4
+PointerAlignment: Right
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortLambdasOnASingleLine: Inline
+IndentCaseLabels: false
+# Include order is part of the build here (kernel headers, the ABI header
+# forced in first), and comments hold aligned tables: neither is rearranged.
+SortIncludes: Never
+ReflowComments: false

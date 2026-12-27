@@ -1,0 +1,46 @@
+# clang-tidy findings that tools/lint.sh reports as known instead of failing.
+# One per line: file, message and check, without line numbers (they move).
+# A finding that is fixed must be removed from here; the script says so.
+
+# ---- driver and provider: waiting for a driver change -------------------------
+# These are in code that is compiled into the kernel extension or the verbs
+# provider. They were found on 2026-12-27 and have not been examined one by
+# one: each needs reading, and a fix changes the driver, so it goes with a
+# driver build and its hardware run. Several are in paths the analyzer reaches
+# only with a null object that the callers do not pass.
+driver/common/cx5_ethernet_frame.cpp: warning: Value stored to 'l4_length' is never read [clang-analyzer-deadcode.DeadStores]
+driver/common/cx5_ethernet_frame.cpp: warning: Value stored to 'l4' is never read [clang-analyzer-deadcode.DeadStores]
+driver/common/cx5_ethernet_queue.cpp: warning: expression is redundant [misc-redundant-expression]
+driver/common/cx5_user_command.hpp: warning: Array access (from variable 'in') results in a null pointer dereference [clang-analyzer-core.NullDereference]
+driver/kext/apple_provider.cpp: warning: Access to field 'context' results in a dereference of a null pointer (loaded from field 'pd') [clang-analyzer-core.NullDereference]
+driver/kext/apple_provider.cpp: warning: Access to field 'regions' results in a dereference of a null pointer (loaded from field 'context') [clang-analyzer-core.NullDereference]
+driver/kext/apple_provider.cpp: warning: Null pointer passed as 2nd argument to memory comparison function [clang-analyzer-unix.cstring.NullArg]
+driver/kext/apple_provider.cpp: warning: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+driver/kext/apple_provider.cpp: warning: the result from calling 'memcpy' is not null-terminated [bugprone-not-null-terminated-result]
+driver/kext/apple_provider.cpp: warning: Value stored to 'next' during its initialization is never read [clang-analyzer-deadcode.DeadStores]
+driver/kext/kernel_hca.cpp: warning: decrementing and referencing a variable in a complex condition can cause unintended side-effects due to C++'s order of evaluation, consider moving the modification outside of the condition to avoid misunderstandings [bugprone-inc-dec-in-conditions]
+driver/provider/user_provider.c: warning: Access to field 'context' results in a dereference of a null pointer (loaded from variable 'pd') [clang-analyzer-core.NullDereference]
+
+# ---- tests: as written --------------------------------------------------------
+# Test code that does this on purpose: an object used after a move to check it
+# was emptied, sizeof on a pointer in a stand-in for a kernel call, a condition
+# written out in full for the reader.
+lib/devx/tests/test_shim.c: warning: Value stored to 'tir' is never read [clang-analyzer-deadcode.DeadStores]
+tests/fixtures/carrier_port/test_carrier_port.cpp: warning: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+tests/unit/test_apple_provider.cpp: warning: logical expression is always false [misc-redundant-expression]
+tests/unit/test_apple_provider.cpp: warning: suspicious usage of 'sizeof()' on an expression of pointer type [bugprone-sizeof-expression]
+tests/unit/test_kernel_hca.cpp: warning: expression is redundant [misc-redundant-expression]
+tests/unit/test_startup_profile_cli.c: warning: Value of 'errno' was not checked and may be overwritten by function 'fread' [clang-analyzer-unix.Errno]
+
+# ---- validation programs: not defects -----------------------------------------
+# getenv called twice on the same name (it cannot return null the second
+# time), an option that is range-checked before it divides, memory not freed
+# on the way out of a program that is exiting, and a counter kept for clarity.
+validation/bandwidth/realmlx5_bw.c: warning: Division by zero [clang-analyzer-core.DivideZero]
+validation/mac/object_limit_check.c: warning: Potential leak of memory pointed to by 'cq' [clang-analyzer-unix.Malloc]
+validation/mac/object_limit_check.c: warning: Potential leak of memory pointed to by 'mr' [clang-analyzer-unix.Malloc]
+validation/mac/object_limit_check.c: warning: Potential leak of memory pointed to by 'qp' [clang-analyzer-unix.Malloc]
+validation/mac/verbs_raw_check.c: warning: Dereference of null pointer [clang-analyzer-core.NullDereference]
+validation/mac/verbs_wait_check.c: warning: Although the value stored to 'n' is used in the enclosing expression, the value is never actually read from 'n' [clang-analyzer-deadcode.DeadStores]
+validation/mac/verbs_wait_check.c: warning: Value stored to 'n' is never read [clang-analyzer-deadcode.DeadStores]
+validation/verbs_peer.c: warning: Null pointer passed as 1st argument to string comparison function [clang-analyzer-unix.cstring.NullArg]

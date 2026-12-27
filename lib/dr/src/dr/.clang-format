@@ -1,0 +1,3 @@
+# rdma-core's files: not formatted.
+DisableFormat: true
+SortIncludes: Never

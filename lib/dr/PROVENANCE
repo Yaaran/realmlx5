@@ -1,0 +1,21 @@
+realmlx5-dr: provenance
+
+src/dr/            rdma-core 66.0, providers/mlx5: dr_*.c, mlx5dv_dr.h, dr_ste.h, dr_ste_v1.h, mlx5_ifc.h,
+                   wqe.h, mlx5dv.h. Unchanged; any change made here is listed below.
+src/include/infiniband/   rdma-core 66.0, libibverbs (verbs.h, verbs_api.h, tm_types.h), providers/mlx5 (mlx5_api.h),
+                   kernel-headers/rdma (ib_user_ioctl_verbs.h, mlx5_user_ioctl_verbs.h). Unchanged.
+src/include/rdma/  rdma-core 66.0, kernel-headers/rdma. Unchanged.
+src/include/ccan/  rdma-core 66.0, ccan (MIT and CC0; licenses/LICENSE.MIT, licenses/LICENSE.CCO). Unchanged.
+src/include/util/  rdma-core 66.0, util. Unchanged.
+licenses/          rdma-core 66.0: COPYING.md, COPYING.BSD_MIT, ccan licenses.
+
+rdma-core release archive: rdma-core-66.0.tar.gz from https://github.com/linux-rdma/rdma-core,
+sha256 385a3f2e7a919fedcf6c9c4bece4d40717c5627b6dbb1fedc805a50dd819c1a1.
+
+rdma-core's files are dual licensed (GPL-2.0 or the OpenIB.org BSD license); they are used here under the
+OpenIB.org BSD (MIT variant) license, licenses/COPYING.BSD_MIT. Every file keeps its copyright notice.
+
+compat/ and src/os/ are written for this library (the macOS stand-ins and the layer over the realmlx5 DevX
+shim) and are under the same OpenIB.org BSD (MIT variant) license.
+
+Changes to rdma-core files: none.

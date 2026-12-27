@@ -1,0 +1,32 @@
+# Static checks for the project's own code (tools/lint.sh). A modest set:
+# likely bugs and the analyzer's core checks, not style. The files imported
+# from rdma-core in lib/dr are not checked.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-reserved-identifier,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-multi-level-implicit-pointer-conversion,
+  -bugprone-casting-through-void,
+  -bugprone-switch-missing-default-case,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-branch-clone,
+  -bugprone-macro-parentheses,
+  -bugprone-signed-bitwise,
+  -bugprone-suspicious-string-compare,
+  -bugprone-unchecked-string-to-number-conversion,
+  -bugprone-invalid-enum-default-initialization,
+  -bugprone-exception-escape,
+  -bugprone-assignment-in-selection-statement,
+  -bugprone-throwing-static-initialization,
+  -bugprone-random-generator-seed,
+  -bugprone-command-processor,
+  clang-analyzer-core.*,
+  clang-analyzer-unix.*,
+  clang-analyzer-deadcode.*,
+  misc-redundant-expression,
+  misc-unused-using-decls
+WarningsAsErrors: ''
+HeaderFilterRegex: '(driver|tools|validation|lib/devx|lib/dr/(src/os|compat|include))/'
