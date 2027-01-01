@@ -1,6 +1,6 @@
 # Virtual functions (SR-IOV)
 
-Status: a design, a read-only report and command encoders with offline tests. **Nothing here has been run on a card.** The driver enables no virtual function, writes nothing to PCI configuration space for them and issues none of the commands below except two capability queries at start. Whether macOS can use a virtual function at all is open, and the first hardware test at the end of this page is there to settle it before any more is built.
+Status: built and run on the lab's card. `realmlx5 sriov` makes up to six virtual functions on the card's first port, for this Mac, for a virtual machine or for nobody, and the same driver runs one on the host and in a macOS guest. This page keeps the order in which that was worked out: the design first, as it was written before anything ran, then what each round on the card found. Where the design and the findings differ, the findings are what the driver does. [Known bugs](#known-bugs) are at the end.
 
 The aim: several virtual functions (VFs) on one physical function (PF), the card's embedded switch forwarding between the port and the VFs by destination address, so that each VF can be given to a virtual machine of its own.
 
