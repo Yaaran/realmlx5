@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* A completion channel waited on with poll(), through the descriptor of
  * driver/abi/apple_verbs_wait.h. One process and one port: a datagram queue
  * pair sends to itself through an address handle to the port's own address.

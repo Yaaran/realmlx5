@@ -152,16 +152,19 @@ def verify_peer_gid(run, args, gid):
 
 
 def mac_gids(checker, device):
-    """The live RoCE v2 entries {GID: (index, ifindex)} of one active CX5 in cx5-native-check output."""
+    """The live RoCE v2 entries {GID: (index, ifindex)} of one active card in cx5-native-check output.
+
+    The part numbers are those of realmlx5_supported_device (driver/abi/cx5_device.h) and of
+    their virtual functions (the even numbers between)."""
     lines = checker.splitlines()
     selected = [i for i, line in enumerate(lines) if line.startswith('device=' + device + ' ')]
     if len(selected) != 1:
         raise RuntimeError('Expected one selected Mac verbs device')
     i = selected[0]
     if (i + 2 >= len(lines) or
-            not re.fullmatch(r'device=\S+ vendor=0x15b3 part=0x101[579] ports=1 cx5=1', lines[i]) or
+            not re.fullmatch(r'device=\S+ vendor=0x15b3 part=0x10(?:1[3-9a-f]|21) ports=1 cx5=1', lines[i]) or
             lines[i + 1] != 'port=1 state=4 physical=5 link_layer=2'):
-        raise RuntimeError('Selected Mac device is not an active CX5')
+        raise RuntimeError('Selected Mac device is not an active supported card')
     entries = {}
     for line in lines[i + 2:]:
         if not line.startswith('gid_index='):

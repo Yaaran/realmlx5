@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Checks, against a Linux peer, what a queue pair whose owner posts for itself
  * gained: requests larger than one block (many scatter entries, more inline
  * bytes), memory windows of both kinds, and re-registration. One source, two

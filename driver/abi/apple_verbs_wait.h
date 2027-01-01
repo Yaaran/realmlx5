@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* A completion channel a process can wait on beside file descriptors.
  *
  * On macOS an ibv_comp_channel is not a descriptor: ibv_get_cq_event blocks

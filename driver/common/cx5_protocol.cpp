@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The card's command interface as bytes: big-endian fields, command
 // mailboxes, the layout of a command and its answer, and the lease that
 // marks a command slot busy until its answer or a timeout. Declared in

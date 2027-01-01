@@ -57,6 +57,18 @@ void *mbuf_pkthdr_header(mbuf_t m) {
     return m ? (void *)m->hdr : nullptr;
 }
 
+mbuf_t mbuf_next(mbuf_t) {
+    return nullptr;
+}
+size_t mbuf_len(mbuf_t m) {
+    return m ? m->pktlen : 0;
+}
+void *mbuf_data(mbuf_t m) {
+    return m ? m->data : nullptr;
+}
+addr64_t mbuf_data_to_physical(void *p) {
+    return addr64_t(uintptr_t(p));
+}
 int mbuf_copydata(mbuf_t m, size_t off, size_t len, void *dst) {
     if (!m || off + len > m->pktlen) return EINVAL;
     memcpy(dst, m->data + off, len);

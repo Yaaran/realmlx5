@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Original userspace posting helpers for a user-posted QP whose work-queue
 // page (receive queue, send queue, doorbell record) and whose context UAR
 // page are mapped into the process. Byte layouts follow the public NVIDIA

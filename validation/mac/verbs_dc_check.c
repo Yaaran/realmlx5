@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* DC (dynamically connected) transport between this Mac and a Linux peer,
  * both ways.
  *

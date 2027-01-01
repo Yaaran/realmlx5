@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #ifdef CX5_NATIVE_TEST
@@ -8,6 +9,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
+#include <IOKit/IOMultiMemoryDescriptor.h>
 #include <IOKit/IOMapper.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #endif
@@ -19,7 +21,12 @@ namespace cx5_native {
 // or physical addresses as device addresses on Apple Silicon.
 struct Buffer {
     static constexpr uint64_t max_allocation_bytes = 64ull * 1024 * 1024;
+    // One buffer in `memory`, or (see `contiguous_first`) several joined into
+    // one descriptor, which `view` then maps as one run of kernel addresses.
     IOBufferMemoryDescriptor *memory = nullptr;
+    IOMemoryDescriptor *joined = nullptr;
+    IOMemoryMap *view = nullptr;
+    IOMemoryDescriptor *descriptor() const { return memory ? memory : joined; }
     IODMACommand *mapping = nullptr;
     uint8_t *cpu = nullptr;
     uint64_t dma = 0, size = 0;
@@ -30,6 +37,22 @@ struct Buffer {
     // queue, the pages given to firmware, every queue and packet buffer.
     static uint64_t mapped(IOMapper *mapper);
     IOMapper *through = nullptr;
+    // Behind a virtual machine's IOMMU each separate run of memory is one more
+    // piece of a request to the host, so memory in one piece is asked for
+    // first there; elsewhere the pieces cost nothing and are not asked for.
+    // A small machine may not have 32 MiB in one piece, and its memory taken
+    // as it comes can be more runs than one request carries: between the
+    // two, the buffer is built from smaller pieces, each of them one run.
+    static bool contiguous_first;
+    // Only where the owner says so (the packet pools), and only large ones:
+    // 8 MiB as it comes is at most 512 runs of 16 KiB. Other buffers are
+    // tested through `memory` for "allocated" or mapped to a process from it.
+    bool may_piece = false;
+    static constexpr uint64_t pieces_above = 8ull << 20;
+    static constexpr uint32_t most_pieces = 768;
+    // Buffers built from pieces since load, and the piece size of the last.
+    static uint32_t pieced, pieced_bytes;
+    IOReturn allocate_pieces(uint64_t piece);
 };
 
 // The sampler and data path hold different locks. These flags are latched
@@ -44,6 +67,11 @@ public:
         __atomic_store_n(&value_, value, __ATOMIC_RELEASE);
         return value;
     }
+    // For a flag that one side writes and then reads a counter, while the
+    // other side raises that counter and then reads the flag: fully ordered,
+    // so that one of the two sees the other.
+    bool ordered() const { return __atomic_load_n(&value_, __ATOMIC_SEQ_CST); }
+    void set_ordered(bool value) { __atomic_store_n(&value_, value, __ATOMIC_SEQ_CST); }
     SharedFlag(const SharedFlag &) = delete;
     SharedFlag &operator=(const SharedFlag &) = delete;
 };
@@ -62,6 +90,25 @@ public:
     IOReturn attach(IOPCIDevice *device, IOService *owner);
     uint16_t vendor_id() const { return vendor_id_; }
     uint16_t device_id() const { return device_id_; }
+    // A function's device and vendor ids in one word, as its id registers
+    // give them. A virtual function's own id registers read all ones though
+    // it is there (the ids are in its physical function's SR-IOV
+    // capability); a hypervisor normally fills them in for its guest, and
+    // where nothing does, whoever made the device recorded them in its
+    // "RealMLX5VfVendorId" and "RealMLX5VfDeviceId" properties, which are then what is used.
+    static uint32_t identity(IOPCIDevice *device, bool *recorded = nullptr);
+    // The function no longer answers: its id registers read all ones, or
+    // for a function whose ids always do, its class code does.
+    bool absent() const;
+    // A virtual function's device can appear before its memory answers:
+    // whoever turned the functions on learns where their memory goes only
+    // from the scan that publishes the device, and switches it on after.
+    // Waits for the first register to read as something, up to three
+    // seconds; returns at once on any other function.
+    void await_memory();
+    // What tells this system and this function's place in it from any
+    // other, for an address that has to be made up: at most `bytes` of it.
+    size_t system_seed(uint8_t *seed, size_t bytes) const;
     // Reads the device's and its ancestors' PCIe control state into `text`
     // (registry diagnostic) and, when bytes is a power of two in 128..4096,
     // sets this device's maximum read request size, restored on close.
@@ -80,6 +127,9 @@ public:
     // Says why in `note` when it does nothing.
     bool raise_payload(uint32_t bytes, char *note, size_t note_bytes);
     uint32_t max_payload_applied() const { return payload_applied_; }
+    // Puts the raised size back on the path when the system has written
+    // its own over it; how many devices were written, 0 when all is as set.
+    unsigned reassert_payload();
     IOReturn open();
     bool execute(const uint8_t *input, size_t input_bytes, uint8_t *output, size_t output_bytes);
     // Input longer than the queue's own chain, up to
@@ -151,12 +201,141 @@ public:
     bool write_eth32(uint64_t offset, uint32_t value);
     bool configure_blueflame(uint64_t uar_offset, uint32_t buffer_bytes);
     bool write_blueflame(uint64_t offset, const uint8_t *wqe);
+    // 64 or 128 forces the form of that write; 0 chooses again by the
+    // processor. Returns what is in force (0: not chosen yet).
+    uint32_t blueflame_block(uint32_t bytes) { return bf_block_ = bytes; }
+    uint32_t blueflame_block() const { return bf_block_; }
     uint32_t blueflame_map_options() const { return bf_options_; }
     // One bounded 16 KiB BAR page as a physical-range descriptor that the
     // Apple core can map into a user task (device memory, never the control
     // page, never overlapping the kernel's own UAR page). Caller releases.
     IOMemoryDescriptor *bar_page_descriptor(uint64_t page_offset);
     IOMapper *mapper() const { return mapper_; }
+    // The address at which the card reads memory the driver did not
+    // allocate (a buffer of the network stack's), given its physical
+    // address; false when it has none without a mapping. Behind an IOMMU
+    // it has none: the caller maps the pages of each packet it sends
+    // (send_page_map below).
+    // One page of memory the driver did not allocate, mapped for the card
+    // to read, and the mapping undone. May sleep.
+    bool send_page_map(uint64_t physical, uint64_t bytes, uint64_t &dma, void *&handle);
+    void send_page_unmap(void *handle);
+    // The pages of one packet (whole pages, by physical address) mapped in
+    // one call, `dma` given for each; null when they cannot be. The objects
+    // a mapping needs are kept and used again. May sleep.
+    static constexpr uint32_t send_run_pages = 48;
+    void *send_pages_map(const uint64_t *pages, uint32_t count, uint64_t *dma);
+    void send_pages_unmap(void *handle);
+    void send_pages_drain();
+#if REALMLX5_SRIOV
+    // TEST ONLY. One virtual function brought far enough to answer one
+    // command of its own: see vf_probe in kernel_transport.cpp. What each
+    // step read is left in `VfProbe`; `stage` is the last one reached.
+    struct VfProbe {
+        uint32_t stage = 0;
+        uint32_t enable_status = 0, enable_syndrome = 0;
+        uint64_t window_base = 0, window_limit = 0, own_bar = 0, own_physical = 0, other_bar = 0;
+        uint64_t vf_bar_bytes = 0, vf_bar = 0;
+        // The bridge's and its parent's 32-bit memory windows (register
+        // 0x20), and what the bridge's was set to for the test.
+        uint32_t bridge_memory = 0, parent_memory = 0, bridge_memory_set = 0;
+        uint32_t control = 0, vf_command = 0;
+        uint32_t segment[5] = {}; // +0, +4, +0x10, +0x14, +0x1fc as first read
+        uint64_t queue_dma = 0;
+        uint32_t queue_read[2] = {}, starting = 0;
+        uint32_t completed = 0, polls = 0, delivery = 0, status = 0, syndrome = 0;
+    };
+    void vf_probe(uint32_t capability, VfProbe &probe);
+    // TEST ONLY: `count` virtual functions given macOS devices. Each gets a
+    // record in the PCI family's own lists, made from the family's own
+    // allocation zones, with a range for its BAR 0 that the family places
+    // and a device-tree entry naming its owner (two bits of `owners` each),
+    // and the family is asked to scan. With `command`, each then runs its
+    // first firmware command through its own device. vf_remove takes them
+    // away again the way an unplugged function goes. A note of what
+    // happened in `text`.
+    struct VfDevice {
+        IOPCIDevice *nub = nullptr;
+        IORegistryEntry *entry = nullptr;
+        uint8_t *record = nullptr;
+    };
+    VfDevice vf_devices_[6];
+    unsigned vf_made_ = 0;
+    void vf_make(uint32_t capability, unsigned count, uint32_t owners, bool command, const uint8_t own_mac[6],
+                 char *text, size_t text_bytes);
+    // The card's switch in Linux's legacy layout, for the test: one table,
+    // an entry for this function's address, one for each virtual
+    // function's (which it is given here), one for group addresses to
+    // every port and the wire, and what else comes from the wire to this
+    // function. `stage` says how far it got (9 is all of it).
+    unsigned vf_switch_on(const uint8_t own_mac[6], unsigned count);
+    void vf_switch_off();
+    bool vf_table_made_ = false;
+    uint32_t vf_switch_status_ = 0, vf_switch_syndrome_ = 0;
+    uint32_t vf_table_ = 0, vf_groups_[3] = {}, vf_group_count_ = 0, vf_entries_ = 0;
+    void vf_remove(uint32_t capability, char *text, size_t text_bytes);
+    // Each virtual function's address as the switch has it, and its
+    // port's state as last asked. A new address is given to the function
+    // and replaces its entry in the switch's table; the function's driver
+    // reads it when it next starts. False when the card refused.
+    // How many interrupt vectors each one made is told to ask for (0: not
+    // told, and its driver goes by the setting).
+    unsigned vf_vectors_each_ = 0;
+    uint8_t vf_macs_[6][6] = {};
+    uint8_t vf_links_[6] = {};
+    bool vf_set_mac(unsigned index, const uint8_t mac[6]);
+    bool vf_set_link(unsigned index, unsigned admin);
+    // What the switch holds a virtual function to: a VLAN put on what it
+    // sends and taken off what it is given, with nothing of another VLAN
+    // or untagged given to it and nothing it tagged itself passed; and its
+    // own address as the only one it may send from. The second is off
+    // unless asked for. Both are the function's filters in the switch,
+    // made when either is on and replaced whole when either changes.
+    // False when the card refused, with nothing left on.
+    struct VfFilter {
+        uint32_t table = 0, groups[2] = {};
+        uint8_t group_count = 0, entry_count = 0, entries[2] = {};
+        bool made = false;
+    };
+    VfFilter vf_filters_[6][2]; // what it sends, what it is given
+    uint16_t vf_vlans_[6] = {};
+    uint8_t vf_vlan_priorities_[6] = {};
+    bool vf_spoof_checks_[6] = {};
+    uint32_t vf_policy_status_ = 0, vf_policy_syndrome_ = 0;
+    unsigned vf_policy_stage_ = 0;
+    bool vf_set_policy(unsigned index, uint16_t vlan, unsigned priority, bool spoof_check);
+    // The most a virtual function may send, in Mbit/s, and its share when
+    // several contend: its element in the switch's scheduler, under one
+    // arbiter made with the first and gone with the last. Both zero takes
+    // the function's element away. False when the card refused; the
+    // caller has checked that the card offers the scheduler.
+    uint32_t vf_rate_root_ = 0, vf_rate_elements_[6] = {}, vf_rate_most_[6] = {}, vf_rate_shares_[6] = {};
+    bool vf_rate_root_made_ = false, vf_rate_made_[6] = {};
+    bool vf_set_rate(unsigned index, uint32_t most, uint32_t share);
+    void vf_filters_off(unsigned index);
+    // What the card counted for one virtual function's port, read by this
+    // function as the switch's owner and left on the function's device
+    // when it has changed. One function a call, in turn. False when the
+    // card refused, after which it is not asked again.
+    bool vf_counters_step();
+    unsigned vf_counter_next_ = 0;
+    bool vf_counters_refused_ = false;
+    uint32_t vf_counters_status_ = 0, vf_counters_syndrome_ = 0;
+    uint64_t vf_counters_[6][10] = {}; // realmlx5_sriov_vport_counters, as last left there
+    unsigned vf_first_command(IOPCIDevice *device, char *text, size_t text_bytes);
+#endif
+    bool send_address(uint64_t physical, uint32_t bytes, uint64_t &dma) const {
+        (void)bytes;
+        // Decided at run time by whether the system has an IOMMU for the
+        // card: with none (a guest in a virtual machine whose host isolates
+        // the card) the card's address is the physical one.
+        if (!mapper_) {
+            dma = physical;
+            return true;
+        }
+        dma = 0;
+        return false;
+    }
     // Data callbacks hold the provider lock; willTerminate quiesces them before
     // mappings are released. IOService inactivity is local state, whereas a
     // vendor-ID read synchronously traverses Thunderbolt on every invocation.
@@ -193,13 +372,21 @@ private:
     uint64_t eth_base2_ = 0, eth_uar2_ = 0;
     uint64_t bf_base_ = 0, bf_uar_ = 0;
     uint32_t bf_buffer_ = 0, bf_options_ = 0;
+    // Bytes one BlueFlame write covers: 128 or 64; 0 until the first write
+    // chooses by the processor's cache line.
+    uint32_t bf_block_ = 0;
     bool map_uar(uint64_t page_offset, bool write_combine);
     IOMemoryMap *map_bar_page(uint64_t page_offset, bool write_combine);
     IOMapper *mapper_ = nullptr;
+    IOSimpleLock *send_pool_lock_ = nullptr;
+    void *send_pool_ = nullptr;
     bool run(const uint8_t *input, size_t input_bytes, uint8_t *output, size_t output_bytes, Buffer *chain);
     Buffer queue_{};
     bool bound_ = false, opened_ = false, command_saved_ = false, reset_done_ = false;
     uint16_t saved_command_ = 0, vendor_id_ = 0, device_id_ = 0;
+    // The vendor number as the configuration space reads it: the card's, or
+    // the one a virtual machine was given in its place.
+    uint16_t config_vendor_ = 0;
     uint8_t express_capability_ = 0;
     uint16_t saved_device_control_ = 0;
     bool device_control_saved_ = false;
@@ -209,6 +396,7 @@ private:
     void restore_payload();
     uint8_t token_ = 0;
     void (*service_)(void *) = nullptr;
+    bool ids_recorded_ = false;
     void *service_context_ = nullptr;
     bool servicing_ = false;
     bool in_flight_ = false;   // the first command slot is waiting for its answer

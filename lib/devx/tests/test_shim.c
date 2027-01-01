@@ -326,7 +326,19 @@ int main(void) {
         uint64_t at = 1;
         uint32_t key = 1;
         uint8_t in[80] = {0}, out[16] = {0};
-        assert(!rmx_icm_alloc(ctx, 2, 13, &at) && errno == EINVAL && !at);
+        assert(!rmx_icm_alloc(ctx, 3, 13, &at) && errno == EINVAL && !at);
+        /* Pattern memory: refused where there is none, a piece like the others where there is. */
+        assert(!rmx_icm_alloc(ctx, RMX_ICM_PATTERN, 13, &at) && errno == EINVAL && !at);
+        fake.icm_pattern = 1;
+        {
+            const unsigned pieces = fake.icm_pieces;
+            struct rmx_obj *pattern = rmx_icm_alloc(ctx, RMX_ICM_PATTERN, 13, &at);
+            assert(pattern && fake.icm_kind == 2 && at == 0x2a4000000000ull + ((uint64_t)pieces << 13));
+            assert(rmx_obj_destroy(pattern) == 0);
+            fake.icm_pieces = pieces;
+            at = 1;
+        }
+        fake.icm_pattern = 0;
         assert(!rmx_icm_alloc(ctx, 0, 13, NULL) && errno == EINVAL);
         fake.no_discards = 1;
         assert(!rmx_icm_alloc(ctx, 0, 13, &at) && errno == ENOTSUP);

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // UserMemory: a pinned range of a process's memory, and the bounds on how
 // large a registration may be.
 #pragma once
@@ -34,7 +35,7 @@ public:
     IOReturn translate(uint64_t alias, uint64_t *pages, size_t capacity, size_t &count, unsigned &log_page,
                        unsigned largest_log_page = 0) const; // 0: no ceiling; else pages no larger than this
     void release();                                          // Caller MUST destroy the hardware MKey before this call.
-    bool pinned() const { return umem_ != nullptr || own_ != nullptr; }
+    bool pinned() const { return umem_ != nullptr || own_ != nullptr || parts_ != nullptr; }
     // The same for memory of a task that has no verbs context (a process on
     // the command channel): wires the range and maps it for the device
     // through `mapper`. translate and release work as for pin.
@@ -52,12 +53,29 @@ public:
     // than by pin_task. For registrations made from then on.
     static bool apple_pin();
     static void set_apple_pin(bool yes);
+    // Behind a virtual machine's IOMMU one mapping carries a limited number
+    // of runs of memory, and a process's memory is one run a page at worst:
+    // pin_task then maps a range in pieces of this many bytes (0: whole).
+    static void set_map_piece(uint64_t bytes);
     static uint32_t failures();
+    // The smallest piece a range was mapped in, and how often one was halved.
+    static uint64_t piece_least();
+    static uint32_t piece_halved();
     static uint64_t last_failure();
 
 private:
     IODMACommand *own_ = nullptr;
     IOMemoryDescriptor *own_memory_ = nullptr; // wired for as long as own_ maps it
+    // The same range mapped in pieces instead (see set_map_piece): each its
+    // own descriptor of `piece_` bytes of the range, wired, and its mapping.
+    struct Part {
+        IOMemoryDescriptor *memory;
+        IODMACommand *mapping;
+    };
+    Part *parts_ = nullptr;
+    uint32_t part_count_ = 0, parts_allocated_ = 0;
+    uint64_t piece_ = 0;
+    void release_parts();
     ib_umem *umem_ = nullptr;
     uint64_t start_ = 0, length_ = 0;
 };

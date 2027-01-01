@@ -135,6 +135,44 @@ int mlx5dv_devx_umem_dereg(struct mlx5dv_devx_umem *umem) {
 }
 
 /* ---- commands and objects ---- */
+/* The unit the device hands steering memory out in, asked once. */
+static unsigned icm_block_log(struct mlx5_context *mctx) {
+    if (mctx->icm_block_log) return mctx->icm_block_log;
+    uint32_t in[DEVX_ST_SZ_DW(query_hca_cap_in)] = {0}, out[DEVX_ST_SZ_DW(query_hca_cap_out)] = {0};
+    DEVX_SET(query_hca_cap_in, in, opcode, MLX5_CMD_OP_QUERY_HCA_CAP);
+    DEVX_SET(query_hca_cap_in, in, op_mod, MLX5_SET_HCA_CAP_OP_MOD_DEVICE_MEMORY | HCA_CAP_OPMOD_GET_CUR);
+    if (!command_errno(rmx_cmd(mctx->rmx, in, sizeof(in), out, sizeof(out)), out))
+        mctx->icm_block_log = DEVX_GET(query_hca_cap_out, out, capability.device_mem_cap.log_sw_icm_alloc_granularity);
+    return mctx->icm_block_log;
+}
+/* A card with steering format 1 or later (ConnectX-6 Dx on) keeps what a
+ * header rewrite does (the pattern) apart from the values it writes (an
+ * argument object), and the engine uses both when the card has argument
+ * objects. The patterns lie in a third kind of steering memory, which a
+ * driver before this one does not hand out and a device may not have: the
+ * engine has no way back once it has chosen, so one block is asked for here
+ * first and given back. Without it the engine is told there are no argument
+ * objects and writes rewrites whole into the rewrite memory, as on a
+ * ConnectX-5 and as rdma-core did on these cards before it had patterns.
+ * REALMLX5_DR_NO_PATTERN=1 chooses that without asking. */
+static bool pattern_memory(struct mlx5_context *mctx) {
+    pthread_mutex_lock(&mctx->lock);
+    if (!mctx->pattern) {
+        const char *off = getenv("REALMLX5_DR_NO_PATTERN");
+        const unsigned log = icm_block_log(mctx);
+        uint64_t at = 0;
+        struct rmx_obj *piece = NULL;
+        if (!(off && *off && *off != '0') && log) piece = rmx_icm_alloc(mctx->rmx, RMX_ICM_PATTERN, log, &at);
+        const int e = piece ? 0 : errno;
+        mctx->pattern = piece ? 1 : -1;
+        if (piece) (void)rmx_obj_destroy(piece);
+        mlx5_dbg(stderr, MLX5_DBG_DR, "rewrite pattern memory: %s (errno %d)\n",
+                 piece ? "there, rewrites use patterns and arguments" : "none, rewrites are written whole", e);
+    }
+    const bool there = mctx->pattern > 0;
+    pthread_mutex_unlock(&mctx->lock);
+    return there;
+}
 int mlx5dv_devx_general_cmd(struct ibv_context *ctx, const void *in, size_t inlen, void *out, size_t outlen) {
     const int e = command_errno(rmx_cmd(to_mctx(ctx)->rmx, in, inlen, out, outlen), out);
     if (e) {
@@ -150,8 +188,14 @@ int mlx5dv_devx_general_cmd(struct ibv_context *ctx, const void *in, size_t inle
 	 * offers receive and transmit domains only. */
     if (DEVX_GET(query_hca_cap_in, in, opcode) == MLX5_CMD_OP_QUERY_HCA_CAP &&
         (DEVX_GET(query_hca_cap_in, in, op_mod) >> 1) == (MLX5_SET_HCA_CAP_OP_MOD_GENERAL_DEVICE >> 1) &&
-        outlen >= DEVX_ST_SZ_BYTES(query_hca_cap_out))
+        outlen >= DEVX_ST_SZ_BYTES(query_hca_cap_out)) {
         DEVX_SET(query_hca_cap_out, out, capability.cmd_hca_cap.eswitch_manager, 0);
+        const uint64_t types = DEVX_GET64(query_hca_cap_out, out, capability.cmd_hca_cap.general_obj_types),
+                       argument = 1ULL << MLX5_OBJ_TYPE_HEADER_MODIFY_ARGUMENT;
+        if (DEVX_GET(query_hca_cap_out, out, capability.cmd_hca_cap.steering_format_version) >= MLX5_HW_CONNECTX_6DX &&
+            (types & argument) && !pattern_memory(to_mctx(ctx)))
+            DEVX_SET64(query_hca_cap_out, out, capability.cmd_hca_cap.general_obj_types, types & ~argument);
+    }
     /* The engine takes steering memory in pieces of an eighth of what
 	 * the device says it has. Firmware backs a piece with host pages
 	 * before it answers, and firmware 16.28.2006 never answers for a piece
@@ -168,6 +212,12 @@ int mlx5dv_devx_general_cmd(struct ibv_context *ctx, const void *in, size_t inle
             DEVX_SET(query_hca_cap_out, out, capability.device_mem_cap.log_steering_sw_icm_size, limit);
         if (DEVX_GET(query_hca_cap_out, out, capability.device_mem_cap.log_header_modify_sw_icm_size) > limit)
             DEVX_SET(query_hca_cap_out, out, capability.device_mem_cap.log_header_modify_sw_icm_size, limit);
+        /* Memory for encapsulation headers (newer firmware) is not handed
+		 * out here: told there is none, the engine makes a packet reformat
+		 * context for each, as it does on a card without it. */
+        DEVX_SET(query_hca_cap_out, out, capability.device_mem_cap.log_indirect_encap_sw_icm_size, 0);
+        to_mctx(ctx)->icm_block_log =
+            DEVX_GET(query_hca_cap_out, out, capability.device_mem_cap.log_sw_icm_alloc_granularity);
     }
     return 0;
 }
@@ -559,13 +609,17 @@ struct ibv_dm *mlx5dv_alloc_dm(struct ibv_context *ctx, struct ibv_alloc_dm_attr
     switch ((int)mlx5_attr->type) {
     case MLX5_IB_UAPI_DM_TYPE_STEERING_SW_ICM: kind = RMX_ICM_ENTRIES; break;
     case MLX5_IB_UAPI_DM_TYPE_HEADER_MODIFY_SW_ICM: kind = RMX_ICM_REWRITE; break;
-    default: errno = EOPNOTSUPP; return NULL; /* pattern and encapsulation memory: not on this device */
+    case MLX5_IB_UAPI_DM_TYPE_HEADER_MODIFY_PATTERN_SW_ICM: kind = RMX_ICM_PATTERN; break;
+    default: errno = EOPNOTSUPP; return NULL; /* encapsulation memory: not handed out */
     }
     if (!attr->length) {
         errno = EINVAL;
         return NULL;
     }
-    unsigned log = 0;
+    /* A power of two and a whole number of the device's blocks, as Linux
+	 * rounds a request up: the engine's pattern memory is 32 KiB, which
+	 * may be less than one block. */
+    unsigned log = icm_block_log(to_mctx(ctx));
     while (((size_t)1 << log) < attr->length)
         ++log;
     struct mlx5_dm *dm = calloc(1, sizeof(*dm));

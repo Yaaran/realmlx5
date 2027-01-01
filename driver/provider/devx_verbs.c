@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // rdma-core's mlx5dv_devx_* functions over this driver's command channel
 // (driver/abi/realmlx5_devx.h), for a context opened with
 // MLX5DV_CONTEXT_FLAGS_DEVX. Such a context is joined to a channel opened

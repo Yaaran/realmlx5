@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Original userspace completion engine for the read-only CQ mapping.
 //
 // The kernel remains the owner of every queue: it validates and posts WRs,

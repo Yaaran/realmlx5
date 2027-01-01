@@ -129,6 +129,8 @@ struct mlx5_context {
     struct list_head umems; /* memory registered through it, to tell its page size */
     struct rmx_uar *cq_uar; /* the doorbell page completion queues name */
     uint32_t eqn;
+    unsigned icm_block_log; /* the unit steering memory is handed out in; 0 until asked */
+    int pattern;            /* rewrite pattern memory: 0 not yet tried, 1 there, -1 not */
 };
 static inline struct mlx5_context *to_mctx(struct ibv_context *ctx) {
     return container_of(ctx, struct mlx5_context, vctx.context);

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Static checks for the project's own code. Changes nothing.
 #
 #   - every tracked shell script, with shellcheck

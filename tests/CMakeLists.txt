@@ -10,7 +10,7 @@ set(DRIVER_INCLUDES ${R}/driver/common ${R}/driver/abi)
 set(KEXT_INCLUDES ${DRIVER_INCLUDES} ${R}/driver/kext)
 # Several tests keep more than one queue on the stack, which with the
 # sanitizers' frames needs more than the default 8 MiB.
-set(BIG_STACK -Wl,-stack_size,0x4000000)
+set(BIG_STACK -Wl,-stack_size,0x10000000)
 
 add_library(abort_guard SHARED EXCLUDE_FROM_ALL support/abort_guard.c)
 set(TEST_ENVIRONMENT
@@ -84,7 +84,10 @@ offline_test(test-apple-build-ids-c++ SOURCES ${CMAKE_CURRENT_BINARY_DIR}/test_a
 foreach(name command_wait pointer_index wire_credit lag)
   offline_test(test-${name} SOURCES unit/test_${name}.cpp INCLUDES ${DRIVER_INCLUDES} OPTIONS ${BASE})
 endforeach()
+offline_test(test-command-queue-ownership SOURCES unit/test_command_queue_ownership.cpp INCLUDES ${KEXT_INCLUDES} OPTIONS ${BASE})
 offline_test(test-device-identity SOURCES unit/test_device_identity.c INCLUDES ${DRIVER_INCLUDES} OPTIONS ${BASE})
+offline_test(test-sriov SOURCES unit/test_sriov.c INCLUDES ${DRIVER_INCLUDES} OPTIONS ${BASE})
+offline_test(test-sriov-report SOURCES unit/test_sriov_report.c ${R}/tools/realmlx5_sriov_report.c INCLUDES ${DRIVER_INCLUDES} ${R}/tools OPTIONS ${BASE})
 offline_test(test-user-completion SOURCES unit/test_user_completion.c INCLUDES ${DRIVER_INCLUDES} OPTIONS ${BASE})
 foreach(name protocol mailboxes verbs user_mkey work_queue ethernet ethernet_frame ethernet_offload)
   offline_test(test-${name} SOURCES unit/test_${name}.cpp $<TARGET_OBJECTS:test_common> INCLUDES ${DRIVER_INCLUDES} OPTIONS ${CXXBASE})
@@ -155,11 +158,21 @@ offline_test(test-rx-handoff-thread SANITIZER thread TIMEOUT 60 SOURCES fixtures
   INCLUDES ${R}/driver/kext fixtures/rx_handoff/fakes OPTIONS ${CXXBASE})
 # Which pairs of functions a managed MTU change may treat as one host's card.
 offline_test(test-scope-pair TIMEOUT 30 SOURCES fixtures/managed_scope/test_scope_pair.cpp INCLUDES ${R}/driver/kext OPTIONS ${CXXBASE})
+# Which path an MTU change takes for what the registry shows (one function
+# alone, a sibling that is not ours, both functions ours) and what each accepts.
+offline_test(test-scope-single TIMEOUT 30 SOURCES fixtures/managed_scope/test_scope_single.cpp INCLUDES ${R}/driver/kext OPTIONS ${CXXBASE})
 
 # ---- the DevX library against a stand-in for the driver -------------------------
 offline_test(test-devx-shim STACK
   SOURCES ${R}/lib/devx/tests/test_shim.c ${R}/lib/devx/tests/fake_backend.c ${R}/lib/devx/src/shim.c ${R}/lib/devx/src/backend_iokit.c
   INCLUDES ${R}/lib/devx/include OPTIONS ${BASE} LIBS ${REALMLX5_IOKIT})
+# The layer under rdma-core's steering engine, against the same stand-in:
+# what it tells the engine of a card with steering format 1 and which
+# steering memory it asks for. rdma-core's headers are GNU C.
+offline_test(test-dr-os
+  SOURCES ${R}/lib/dr/tests/test_os.c ${R}/lib/devx/tests/fake_backend.c
+  INCLUDES ${R}/lib/dr/compat ${R}/lib/dr/src/include ${R}/lib/dr/src/dr ${R}/lib/dr/include ${R}/lib/devx/tests
+  OPTIONS -O2 -g -std=gnu17 LIBS realmlx5dr)
 
 add_custom_target(check
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure

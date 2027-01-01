@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Keeping the system's interface counters level with the wire. The system
 // counts only what passes through its own stack; RDMA and frames a process
 // sends and receives on its own queues go by uncounted. The port counts

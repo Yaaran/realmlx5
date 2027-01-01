@@ -1,54 +1,15 @@
-/* realmlx5: the one tool for the card's ports.
- *
- *   realmlx5 show enN             link, error correction, flow control, priorities, temperature, RoCE congestion
- *   realmlx5 wol [off|magic|0xNN]  wake on LAN for every port: what the card offers and has set, or set it (root)
- *   realmlx5 reg enN ID [BYTES [HEX]]  one register as the device returns it (hex; ID like 0x5004); HEX is
- *                                 what it is asked about, the leading bytes of the register
- *   realmlx5 pause enN on|off|send|obey       pause frames for the whole link (ends per-priority flow control)
- *   realmlx5 pfc enN off|P[,P...]             flow control for these priorities, 0 to 7 (ends whole-link pause)
- *   realmlx5 prio enN P=TC [P=TC...]          which traffic class a priority uses
- *   realmlx5 ets enN S0,S1,...,S7             default, or each traffic class's share in percent (summing to 100) or s for strict
- *   realmlx5 speed enN auto|100G|50G|40G|25G|10G|1G   the speeds offered; the link is taken down and up
- *   realmlx5 autoneg enN on|off               the link is taken down and up
- *   realmlx5 fec enN auto|rs|fc|off           error correction for the speed running; the link is taken down and up
- *   realmlx5 link enN down|up                 the port's administrative state
- *   realmlx5 cc enN rp|np P on|off            RoCE congestion control for a priority: reaction or notification point
- *   realmlx5 pin driver|apple                 who wires and maps memory registered with ibv_reg_mr from now on
- *   realmlx5 odp [enN]                        what the card says it could do with memory that is not pinned
- *   realmlx5 odp above MiB|all | budget MiB   page registrations of that size or more (0: only when asked); how
- *                                             much of paged registrations stays mapped at once (root; both now)
- *   realmlx5 odp table MiB                    host memory for the card's tables of paged registrations: 2 GiB of them a MiB (root)
- *   realmlx5 odp chunk MiB | odp ahead MiB    chunk size of paged registrations made from now on (1 to 256, a power of two);
- *                                             how far ahead of faults walking forward chunks are mapped, 0 for never (root)
- *   realmlx5 odp prefault on|off | odp log    map a paged registration when it is made (root); the last chunks mapped
- *   realmlx5 odp on|off                       switch the card's paging capabilities on at each port's next start (root);
- *                                             nothing is paged yet
- *   realmlx5 dcqcn [enN]                      the card's RoCE congestion settings (DCQCN): how it notifies a sender
- *                                             (np) and how it slows and recovers when notified (rp)
- *   realmlx5 dcqcn enN np|rp NAME=VALUE ...   change them, for queue pairs made from then on at least; forgotten when the
- *                                             driver next starts or the port is recovered (the personality value
- *                                             RealMLX5CnpIntervalMicroseconds sets np's interval at every start)
- *   realmlx5 recover                          each port: quarantined or not, what faulted and when, recoveries so far
- *   realmlx5 recover enN                      reset that port's function and start it again (its open queue pairs and
- *                                             channels die; the other port keeps running). For a quarantined port.
- *   realmlx5 recover auto on|off              have the driver do that by itself when a port is quarantined (at most
- *                                             three times between restarts); off when the driver starts
- *   realmlx5 set [--interface enN] [KEY VALUE | --queues | --rx-prep]
- *                                             the driver's registry settings (realmlx5_set.c has the list)
- *   realmlx5 stats [enN] [--all]              per-queue counts of the system's own traffic, and what the driver
- *                                             credited to the interface for traffic that bypasses the system
- *   realmlx5 bond [-n] up SAVEFILE NAME MTU ADDR/MASK[,ADDR/MASK] enA enB | down SAVEFILE
- *                                             a link aggregate in the system's network configuration (bondcfg.c)
- *   realmlx5 check [--require-gid] [--provider PATH]
- *                                             what Apple's RDMA library sees of the card: devices, port states,
- *                                             addresses; with --require-gid, fails unless a port is active with a
- *                                             RoCE v2 address (validation/mac/cx5_native_check.c)
- *   realmlx5 hairpin IN OUT MATCH... [ACTION...]   forwarding inside the card (lib/dr/tools/hairpin.c)
- *
- * Reading needs an administrator's account; changing needs root. The
- * changes last until the driver next starts: nothing is stored on the card.
- * The driver lets through only the registers on its list. */
+/* SPDX-License-Identifier: Apache-2.0 */
+/* realmlx5: the one tool for the card's ports. Its commands are listed in tools/realmlx5-help.txt, which
+ * `realmlx5 help` prints and the manual page realmlx5(8) is made from: a new command is described there. */
 #include "../driver/abi/realmlx5_devx.h"
+#include "realmlx5_sriov_report.h"
+#include "../driver/abi/realmlx5_qp_report.h"
+#include "realmlx5_help.h"
+#include "source-revision.txt.h"
+#include <IOKit/kext/KextManager.h>
+#include <mach-o/loader.h>
+#include <mach-o/fat.h>
+#include <libkern/OSByteOrder.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <time.h>
@@ -103,7 +64,7 @@ static int reg_write(struct realmlx5_devx *devx, unsigned id, const uint8_t *reg
         realmlx5_devx_port_admin(devx, in, 16 + bytes, out, &out_bytes, &status, &device, &syndrome);
     if (!result && !status) return 0;
     fprintf(stderr, "register 0x%04x not written: %s (call 0x%x, status %u, device status 0x%x, syndrome 0x%x)\n", id,
-            status == REALMLX5_DEVX_REFUSED    ? "root is needed"
+            status == REALMLX5_DEVX_REFUSED    ? "root is needed, and the port is not a virtual function's to change"
             : status == REALMLX5_DEVX_FIRMWARE ? "the device refused it"
                                                : "failed",
             result, status, device, syndrome);
@@ -212,13 +173,27 @@ static int change(struct realmlx5_devx *devx, const char *what, int count, char 
         uint8_t select[64] = {0};
         select[3] = 4;
         if (reg_read(devx, 0x5004, r, 64, select, 0)) return 1;
-        const uint32_t can = be32(r + 0x0c);
-        uint32_t offer = be32(r + 0x18);
+        /* A card with extended modes (a ConnectX-6 or later) is told through
+         * the extended fields alone, as Linux does; one without, the legacy. */
+        static const struct {
+            const char *name;
+            uint32_t bits;
+        } wide[] = {{"800G", 0x00180000}, {"400G", 0x00038000}, {"200G", 0x00007000}, {"100G", 0x00000e00},
+                    {"50G", 0x00000180},  {"40G", 0x00000020},  {"25G", 0x00000040},  {"10G", 0x00000010},
+                    {"5G", 0x00000008},   {"2.5G", 0x00000004}, {"1G", 0x00000002}};
+        const int extended = be32(r + 0x08) != 0;
+        const unsigned at = extended ? 0x14 : 0x18;
+        const uint32_t can = be32(r + (extended ? 0x08 : 0x0c));
+        uint32_t offer = be32(r + at);
         uint8_t first = r[0] & 0x40;
         if (what[0] == 's') {
             offer = !strcmp(w, "auto") ? can : 0;
-            for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i)
-                if (!strcasecmp(w, table[i].name)) offer = can & table[i].bits;
+            if (extended) {
+                for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); ++i)
+                    if (!strcasecmp(w, wide[i].name)) offer = can & wide[i].bits;
+            } else
+                for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); ++i)
+                    if (!strcasecmp(w, table[i].name)) offer = can & table[i].bits;
             if (!offer) {
                 fprintf(stderr, "speed: %s is not a speed this port can run\n", w);
                 return 2;
@@ -232,10 +207,10 @@ static int change(struct realmlx5_devx *devx, const char *what, int count, char 
         memset(r, 0, 64);
         r[0] = first;
         r[3] = 4;
-        r[0x18] = (uint8_t)(offer >> 24);
-        r[0x19] = (uint8_t)(offer >> 16);
-        r[0x1a] = (uint8_t)(offer >> 8);
-        r[0x1b] = (uint8_t)offer;
+        r[at] = (uint8_t)(offer >> 24);
+        r[at + 1] = (uint8_t)(offer >> 16);
+        r[at + 2] = (uint8_t)(offer >> 8);
+        r[at + 3] = (uint8_t)offer;
         return reg_write(devx, 0x5004, r, 64) || bounce(devx) ? 1 : 0;
     }
     if (!strcmp(what, "fec")) {
@@ -250,11 +225,27 @@ static int change(struct realmlx5_devx *devx, const char *what, int count, char 
         /* One nibble for each speed family; each is asked for where the port can. */
         for (unsigned shift = 0; shift < 20; shift += 4)
             if (mode && (can >> shift & mode)) ask |= mode << shift;
-        if (mode && !ask) {
+        /* The modes of 50G a lane and up have sixteen bits a family, further
+         * on in the register; of those only RS(544,514), bit 7, is asked for
+         * by name. {capability, request} offsets of each pair of families. */
+        static const uint8_t wide[][2] = {{0x18, 0x20}, {0x1c, 0x24}, {0x28, 0x44}, {0x2c, 0x48}};
+        uint32_t wide_ask[4] = {0};
+        int any_wide = 0;
+        for (unsigned i = 0; i < 4 && mode == 4; ++i) {
+            wide_ask[i] = be32(r + wide[i][0]) & 0x00800080u;
+            any_wide |= wide_ask[i] != 0;
+        }
+        if (mode && !ask && !any_wide) {
             fprintf(stderr, "fec: this port cannot do that at any speed\n");
             return 2;
         }
         memset(r, 0, 80);
+        for (unsigned i = 0; i < 4; ++i) {
+            r[wide[i][1]] = (uint8_t)(wide_ask[i] >> 24);
+            r[wide[i][1] + 1] = (uint8_t)(wide_ask[i] >> 16);
+            r[wide[i][1] + 2] = (uint8_t)(wide_ask[i] >> 8);
+            r[wide[i][1] + 3] = (uint8_t)wide_ask[i];
+        }
         r[0x14] = (uint8_t)(ask >> 24);
         r[0x15] = (uint8_t)(ask >> 16);
         r[0x16] = (uint8_t)(ask >> 8);
@@ -276,7 +267,9 @@ static int change(struct realmlx5_devx *devx, const char *what, int count, char 
             realmlx5_devx_port_admin(devx, in, 16, out, &out_bytes, &status, &device, &syndrome);
         if (!result && !status) return 0;
         fprintf(stderr, "cc: not set (call 0x%x, status %u, device status 0x%x, syndrome 0x%x)%s\n", result, status,
-                device, syndrome, status == REALMLX5_DEVX_REFUSED ? ": root is needed" : "");
+                device, syndrome,
+                status == REALMLX5_DEVX_REFUSED ? ": root is needed, and the port is not a virtual function's to change"
+                                                : "");
         return 1;
     }
     return 2;
@@ -286,6 +279,30 @@ static void hex(const uint8_t *p, size_t bytes) {
     for (size_t i = 0; i < bytes; i += 4)
         printf("%s%02zx: %08x", i % 16 ? "  " : i ? "\n  " : "  ", i, be32(p + i));
     putchar('\n');
+}
+/* QUERY_HCA_CAP: one page of what the card can do (`type` as the card
+ * numbers them: 0 general, 1 Ethernet offloads, 4 RoCE, 7 NIC flow tables
+ * and so on), as it is set now or, with `maximum`, as far as it could be
+ * set. Rows that are all zero are left out. */
+static int caps(struct realmlx5_devx *devx, unsigned type, int maximum) {
+    uint8_t in[16] = {0}, out[16 + 4096] = {0};
+    uint32_t status = 0;
+    in[0] = 0x01;
+    in[6] = (uint8_t)(type >> 7);
+    in[7] = (uint8_t)(type << 1 | (maximum ? 0 : 1));
+    const kern_return_t result = realmlx5_devx_command(devx, in, sizeof(in), out, sizeof(out), &status, NULL);
+    if (result || status) {
+        fprintf(stderr, "capabilities of type %u: %s (call 0x%x, status %u, device syndrome 0x%x)\n", type,
+                result ? "the driver refused the call" : "the device refused it", result, status, be32(out + 4));
+        return 1;
+    }
+    printf("type %u %s\n", type, maximum ? "maximum" : "current");
+    for (size_t row = 0; row < 4096; row += 16) {
+        const uint8_t *p = out + 16 + row;
+        if (!(be32(p) | be32(p + 4) | be32(p + 8) | be32(p + 12))) continue;
+        printf("  %03zx: %08x  %08x  %08x  %08x\n", row, be32(p), be32(p + 4), be32(p + 8), be32(p + 12));
+    }
+    return 0;
 }
 /* A mask of Ethernet protocols (the legacy bits of PTYS) by name. */
 static void speeds(const char *label, uint32_t legacy) {
@@ -302,6 +319,20 @@ static void speeds(const char *label, uint32_t legacy) {
         if (legacy >> names[i].bit & 1) printf(" %s", names[i].name);
     putchar('\n');
 }
+/* A mask of the extended Ethernet protocols of PTYS by name: a rate and a lane count. */
+static void wide_speeds(const char *label, uint32_t mask) {
+    static const struct {
+        unsigned bit;
+        const char *name;
+    } names[] = {{0, "100M"},    {1, "1G"},      {2, "2.5G"},    {3, "5G"},      {4, "10G"},
+                 {5, "40G-4"},   {6, "25G"},     {7, "50G-2"},   {8, "50G-1"},   {9, "100G-4"},
+                 {10, "100G-2"}, {11, "100G-1"}, {12, "200G-4"}, {13, "200G-2"}, {14, "200G-1"},
+                 {15, "400G-8"}, {16, "400G-4"}, {17, "400G-2"}, {19, "800G-8"}, {20, "800G-4"}};
+    printf("  %-12s 0x%08x", label, mask);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+        if (mask >> names[i].bit & 1) printf(" %s", names[i].name);
+    putchar('\n');
+}
 /* realmlx5 show: the port's registers read and printed in words. Changes nothing. */
 static int show(struct realmlx5_devx *devx) {
     uint8_t r[256], select[256];
@@ -314,14 +345,22 @@ static int show(struct realmlx5_devx *devx) {
     speeds("offers", be32(r + 0x18));
     speeds("running", be32(r + 0x24));
     speeds("peer offers", be32(r + 0x30));
+    if (be32(r + 0x08) | be32(r + 0x20)) {
+        printf("  extended modes\n");
+        wide_speeds("can", be32(r + 0x08));
+        wide_speeds("offers", be32(r + 0x14));
+        wide_speeds("running", be32(r + 0x20));
+    }
     memset(select, 0, sizeof(select));
     if (!reg_read(devx, 0x5023, r, 80, select, 0)) {
         const uint32_t active = be32(r + 0x0c) & 0xffffff;
         printf("error correction (PPLM)\n  active 0x%x%s\n  can   0x%08x\n  asked 0x%08x\n", active,
-               active & 4   ? " RS(528,514)"
-               : active & 2 ? " Firecode"
-               : active & 1 ? " none"
-                            : "",
+               active & 0x80    ? " RS(544,514)"
+               : active & 0x200 ? " RS(272,257)"
+               : active & 4     ? " RS(528,514)"
+               : active & 2     ? " Firecode"
+               : active & 1     ? " none"
+                                : "",
                be32(r + 0x10), be32(r + 0x14));
     }
     if (!reg_read(devx, 0x5007, r, 32, select, 0))
@@ -928,6 +967,12 @@ static int stats_show(io_service_t port, io_registry_entry_t nub, const char *na
         printf("    rx %lld packets %lld bytes, tx %lld packets %lld bytes\n", rx_packets,
                number_of(port, "RealMLX5WireCreditRxBytes", NULL), number_of(port, "RealMLX5WireCreditTxPackets", NULL),
                number_of(port, "RealMLX5WireCreditTxBytes", NULL));
+    /* A virtual function: its own port in the card's switch, RDMA's share. */
+    const long long rdma_rx = number_of(port, "RealMLX5VportRdmaRxPackets", &found);
+    if (found)
+        printf("  of this function's traffic, RDMA: rx %lld packets %lld bytes, tx %lld packets %lld bytes\n", rdma_rx,
+               number_of(port, "RealMLX5VportRdmaRxBytes", NULL), number_of(port, "RealMLX5VportRdmaTxPackets", NULL),
+               number_of(port, "RealMLX5VportRdmaTxBytes", NULL));
     CFMutableDictionaryRef all = NULL;
     if (IORegistryEntryCreateCFProperties(port, &all, NULL, 0) || !all) return 0;
     const CFIndex total = CFDictionaryGetCount(all);
@@ -992,12 +1037,875 @@ static int stats(int argc, char **argv) {
     }
     return 0;
 }
-/* The first word chooses the command; the usage at the top of this file lists them. */
+/* A data property of a port's registry entry, at most `room` bytes of it; how many there were, 0 for none. */
+static size_t data_of(io_registry_entry_t entry, const char *key, uint8_t *bytes, size_t room) {
+    CFStringRef name = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+    CFTypeRef cf = IORegistryEntryCreateCFProperty(entry, name, NULL, 0);
+    size_t length = 0;
+    CFRelease(name);
+    if (cf && CFGetTypeID(cf) == CFDataGetTypeID()) {
+        length = (size_t)CFDataGetLength(cf);
+        if (length > room) length = room;
+        CFDataGetBytes(cf, CFRangeMake(0, (CFIndex)length), bytes);
+    }
+    if (cf) CFRelease(cf);
+    return length;
+}
+/* realmlx5 sriov: one port. The capabilities and the PCI capability are the
+ * driver's readings in the registry; the stored configuration is read from
+ * the card now (three reads of the MNVDA register, which the driver lets
+ * through for reading only). */
+static int sriov_show(io_service_t port, io_registry_entry_t nub, const char *name, void *context) {
+    (void)nub;
+    const char *only = context;
+    if (only && strcmp(only, name)) return 0;
+    static uint8_t general[4096], eswitch[4096], tables[4096], qos[4096];
+    uint8_t pci[REALMLX5_SRIOV_PCI_BYTES];
+    struct realmlx5_sriov_reading reading;
+    int found = 0;
+    memset(&reading, 0, sizeof(reading));
+    reading.general_bytes = data_of(port, "RealMLX5CapGeneral", general, sizeof(general));
+    reading.eswitch_bytes = data_of(port, "RealMLX5CapEswitch", eswitch, sizeof(eswitch));
+    reading.tables_bytes = data_of(port, "RealMLX5CapEswitchFlowTable", tables, sizeof(tables));
+    reading.pci_bytes = data_of(port, "RealMLX5SriovCapability", pci, sizeof(pci));
+    reading.general = reading.general_bytes ? general : NULL;
+    reading.eswitch = reading.eswitch_bytes ? eswitch : NULL;
+    reading.tables = reading.tables_bytes ? tables : NULL;
+    reading.qos_bytes = data_of(port, "RealMLX5CapQos", qos, sizeof(qos));
+    reading.qos = reading.qos_bytes ? qos : NULL;
+    reading.pci = reading.pci_bytes ? pci : NULL;
+    reading.pci_offset = (unsigned)number_of(port, "RealMLX5SriovCapabilityOffset", NULL);
+    reading.rid = (uint16_t)number_of(port, "RealMLX5PciRoutingId", &found);
+    reading.rid_known = found;
+    reading.ari_supported = (int)number_of(port, "RealMLX5BridgeAriSupported", &found);
+    if (!found) reading.ari_supported = -1;
+    reading.ari_enabled = (int)number_of(port, "RealMLX5BridgeAriEnabled", &found);
+    if (!found) reading.ari_enabled = -1;
+    struct realmlx5_devx devx;
+    if (!realmlx5_devx_open(name, &devx)) {
+        static const enum realmlx5_sriov_nv_item items[] = {REALMLX5_NV_GLOBAL_PCI_CAP, REALMLX5_NV_GLOBAL_PCI_CONF,
+                                                            REALMLX5_NV_PF_PCI_CONF};
+        reading.nv_read = 1;
+        for (unsigned i = 0; i < 3 && reading.nv_read > 0; ++i) {
+            uint8_t ask[REALMLX5_MNVDA_BYTES], reg[REALMLX5_MNVDA_BYTES];
+            // Each function's own setting is asked for only when the card keeps one.
+            if (items[i] == REALMLX5_NV_PF_PCI_CONF && !reading.nv.per_pf) break;
+            realmlx5_sriov_nv_request(ask, sizeof(ask), items[i]);
+            if (reg_read(&devx, REALMLX5_MNVDA_REGISTER, reg, sizeof(reg), ask, 1))
+                reading.nv_read = -1;
+            else
+                realmlx5_sriov_nv_decode(reg, sizeof(reg), items[i], &reading.nv);
+        }
+        realmlx5_devx_close(&devx);
+    }
+    realmlx5_sriov_report(stdout, name, &reading);
+    return 0;
+}
+/* realmlx5 sriov create, remove, mac, link: one number to the named port's driver, and what it answers. */
+struct sriov_ask {
+    const char *port;
+    uint64_t command;
+    int sent;
+    kern_return_t result;
+    char status[1280];
+};
+static int sriov_send(io_service_t port, io_registry_entry_t nub, const char *name, void *context) {
+    (void)nub;
+    struct sriov_ask *ask = context;
+    if (strcmp(ask->port, name)) return 0;
+    const int64_t value = (int64_t)ask->command;
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &value);
+    const void *keys[1] = {CFSTR("RealMLX5SriovCommand")}, *values[1] = {number};
+    CFDictionaryRef set =
+        CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    ask->result = IORegistryEntrySetCFProperties(port, set);
+    ask->sent = 1;
+    CFRelease(set);
+    CFRelease(number);
+    CFTypeRef cf = IORegistryEntryCreateCFProperty(port, CFSTR("RealMLX5SriovStatus"), NULL, 0);
+    if (cf && CFGetTypeID(cf) == CFStringGetTypeID())
+        CFStringGetCString(cf, ask->status, (CFIndex)sizeof(ask->status), kCFStringEncodingUTF8);
+    if (cf) CFRelease(cf);
+    return 1;
+}
+#if REALMLX5_DEBUG
+/* A debug build's only: realmlx5 sriov raw enN REPLYBYTES HEX, one command to the card as the driver. */
+struct sriov_raw {
+    const char *port;
+    uint8_t bytes[1028];
+    size_t count;
+    int sent;
+    kern_return_t result;
+};
+static int sriov_raw_send(io_service_t port, io_registry_entry_t nub, const char *name, void *context) {
+    (void)nub;
+    struct sriov_raw *raw = context;
+    if (strcmp(raw->port, name)) return 0;
+    CFDataRef data = CFDataCreate(NULL, raw->bytes, (CFIndex)raw->count);
+    const void *keys[1] = {CFSTR("RealMLX5SriovRaw")}, *values[1] = {data};
+    CFDictionaryRef set =
+        CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    raw->result = IORegistryEntrySetCFProperties(port, set);
+    raw->sent = 1;
+    CFRelease(set);
+    CFRelease(data);
+    CFTypeRef cf = IORegistryEntryCreateCFProperty(port, CFSTR("RealMLX5SriovRawReply"), NULL, 0);
+    if (cf && CFGetTypeID(cf) == CFDataGetTypeID()) {
+        const uint8_t *reply = CFDataGetBytePtr(cf);
+        const CFIndex length = CFDataGetLength(cf);
+        printf("%s:", raw->result ? "refused" : "done");
+        for (CFIndex i = 0; i < length; ++i)
+            printf("%s%02x", i % 4 ? "" : " ", reply[i]);
+        printf("\n");
+    }
+    if (cf) CFRelease(cf);
+    return 1;
+}
+static int sriov_raw(const char *port, const char *reply, const char *hex) {
+    struct sriov_raw raw;
+    memset(&raw, 0, sizeof(raw));
+    raw.port = port;
+    const unsigned long ask = strtoul(reply, NULL, 10);
+    raw.bytes[0] = (uint8_t)(ask >> 8);
+    raw.bytes[1] = (uint8_t)ask;
+    raw.count = 4;
+    for (const char *at = hex; at[0] && at[1] && raw.count < sizeof(raw.bytes); at += 2) {
+        unsigned value = 0;
+        if (sscanf(at, "%2x", &value) != 1) return 2;
+        raw.bytes[raw.count++] = (uint8_t)value;
+    }
+    while (raw.count & 3)
+        ++raw.count;
+    if (raw.count < 20) raw.count = 20;
+    (void)ports(sriov_raw_send, &raw);
+    if (!raw.sent) fprintf(stderr, "realmlx5: no realmlx5 port named %s\n", port);
+    return raw.sent && !raw.result ? 0 : 1;
+}
+#endif
+static int sriov_ask_port(const char *port, uint64_t command, const char *what) {
+    struct sriov_ask ask;
+    memset(&ask, 0, sizeof(ask));
+    ask.port = port;
+    ask.command = command;
+    (void)ports(sriov_send, &ask);
+    if (!ask.sent) {
+        fprintf(stderr, "realmlx5: no realmlx5 port named %s\n", port);
+        return 1;
+    }
+    if (ask.result) {
+        fprintf(stderr, "realmlx5: %s not done (0x%x)%s%s\n", what, (unsigned)ask.result, ask.status[0] ? ": " : "",
+                ask.status[0] ? ask.status : ": root is needed, and the SR-IOV build of the driver");
+        return 1;
+    }
+    printf("%s: %s\n", what, ask.status);
+    return 0;
+}
+/* realmlx5 sriov list: every device made for a virtual function, from what the driver left on it. */
+static int sriov_list(void) {
+    static const char *const links[] = {"down", "up", "auto"};
+    io_iterator_t iterator = 0;
+    io_service_t device;
+    int any = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &iterator)) return 1;
+    while ((device = IOIteratorNext(iterator))) {
+        CFTypeRef owner = IORegistryEntryCreateCFProperty(device, CFSTR("RealMLX5VfOwner"), NULL, 0);
+        if (owner && CFGetTypeID(owner) == CFStringGetTypeID()) {
+            char who[64] = "", where[64] = "", interface[40] = "";
+            uint8_t mac[6];
+            int linked = 0;
+            CFStringGetCString(owner, who, (CFIndex)sizeof(who), kCFStringEncodingUTF8);
+            /* The device's name says who drives it; shown as the word the command takes. */
+            const char *shown = !strcmp(who, "realmlx5-vf-self")   ? "host"
+                                : !strcmp(who, "realmlx5-vf-kext") ? "guest"
+                                : !strcmp(who, "realmlx5-vf-dext") ? "guest-dext"
+                                : !strcmp(who, "realmlx5-vf")      ? "reserved"
+                                                                   : who;
+            IORegistryEntryGetLocationInPlane(device, kIOServicePlane, where);
+            CFTypeRef named = IORegistryEntrySearchCFProperty(
+                device, kIOServicePlane, CFSTR("RealMLX5AddressInterface"), NULL, kIORegistryIterateRecursively);
+            if (named && CFGetTypeID(named) == CFStringGetTypeID())
+                CFStringGetCString(named, interface, (CFIndex)sizeof(interface), kCFStringEncodingUTF8);
+            if (named) CFRelease(named);
+            const long long link = number_of(device, "RealMLX5VfLink", &linked);
+            if (!any)
+                printf("VF  function  for         address            port  interface  %14s %16s %14s %16s\n",
+                       "rx packets", "rx bytes", "tx packets", "tx bytes");
+            any = 1;
+            printf("%-3lld %-9s %-11s ", number_of(device, "RealMLX5VfIndex", NULL), where, shown);
+            if (data_of(device, "RealMLX5VfMac", mac, sizeof(mac)) == 6)
+                printf("%02x:%02x:%02x:%02x:%02x:%02x  ", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+            else
+                printf("%-19s", "-");
+            printf("%-5s %-10s", linked && link >= 0 && link <= 2 ? links[link] : "-", interface[0] ? interface : "-");
+            /* What the card's switch counted for the function's port, as the
+             * function saw it: read by the physical function's driver. */
+            struct realmlx5_sriov_vport_counters counters;
+            if (data_of(device, "RealMLX5VfCounters", (uint8_t *)&counters, sizeof(counters)) == sizeof(counters)) {
+                printf(" %14llu %16llu %14llu %16llu\n", (unsigned long long)counters.rx_packets,
+                       (unsigned long long)counters.rx_bytes, (unsigned long long)counters.tx_packets,
+                       (unsigned long long)counters.tx_bytes);
+                printf("%-68s %14llu %16llu %14llu %16llu\n", "    of which RDMA",
+                       (unsigned long long)counters.rdma_rx_packets, (unsigned long long)counters.rdma_rx_bytes,
+                       (unsigned long long)counters.rdma_tx_packets, (unsigned long long)counters.rdma_tx_bytes);
+            } else
+                printf(" %14s %16s %14s %16s\n", "-", "-", "-", "-");
+            /* What the switch holds it to, when anything. */
+            int has_vlan = 0;
+            const long long tag = number_of(device, "RealMLX5VfVlan", &has_vlan);
+            CFTypeRef check = IORegistryEntryCreateCFProperty(device, CFSTR("RealMLX5VfSpoofCheck"), NULL, 0);
+            const int checked = check == kCFBooleanTrue;
+            if (check) CFRelease(check);
+            int has_rate = 0;
+            const unsigned long long rate = (unsigned long long)number_of(device, "RealMLX5VfRate", &has_rate);
+            if (has_rate && rate)
+                printf("    sends at most %llu Mbit/s%s, share %llu\n", rate & 0xffffffffULL,
+                       rate & 0xffffffffULL ? "" : " (no ceiling)", rate >> 32);
+            if ((has_vlan && (tag & 0xfff)) || checked) {
+                printf("    held to:");
+                if (has_vlan && (tag & 0xfff)) printf(" VLAN %lld priority %lld", tag & 0xfff, (tag >> 12) & 7);
+                if (checked) printf("%s its own address as the sender", has_vlan && (tag & 0xfff) ? "," : "");
+                printf("\n");
+            }
+        }
+        if (owner) CFRelease(owner);
+        IOObjectRelease(device);
+    }
+    IOObjectRelease(iterator);
+    if (!any) printf("no virtual functions\n");
+    return 0;
+}
+/* realmlx5 rdma: how fast each function is moving RDMA and everything else, from two readings of the counters
+ * the card's switch keeps for each function's port. A virtual function is shown where the physical function's
+ * driver reads it (the host), and a function that reads its own (a virtual function, as in a guest) as itself. */
+struct rdma_row {
+    char vf[8], who[12], interface[24];
+    uint64_t at[4]; /* RDMA bytes in, out; all bytes in, out */
+};
+static int rdma_own(io_service_t port, io_registry_entry_t nub, const char *name, void *context) {
+    struct rdma_row *rows = context;
+    int found = 0;
+    (void)nub;
+    const uint64_t in = (uint64_t)number_of(port, "RealMLX5VportRdmaRxBytes", &found);
+    if (!found) return 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        if (rows[i].who[0]) continue;
+        snprintf(rows[i].vf, sizeof(rows[i].vf), "-");
+        snprintf(rows[i].who, sizeof(rows[i].who), "this one");
+        snprintf(rows[i].interface, sizeof(rows[i].interface), "%s", name);
+        rows[i].at[0] = in;
+        rows[i].at[1] = (uint64_t)number_of(port, "RealMLX5VportRdmaTxBytes", NULL);
+        rows[i].at[2] = (uint64_t)number_of(port, "RealMLX5WireCreditRxBytes", NULL);
+        rows[i].at[3] = (uint64_t)number_of(port, "RealMLX5WireCreditTxBytes", NULL);
+        break;
+    }
+    return 0;
+}
+static void rdma_read(struct rdma_row *rows) {
+    io_iterator_t iterator = 0;
+    io_service_t device;
+    unsigned count = 0;
+    memset(rows, 0, 16 * sizeof(*rows));
+    if (!IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &iterator)) {
+        while ((device = IOIteratorNext(iterator))) {
+            struct realmlx5_sriov_vport_counters counters;
+            CFTypeRef owner = IORegistryEntryCreateCFProperty(device, CFSTR("RealMLX5VfOwner"), NULL, 0);
+            if (owner && CFGetTypeID(owner) == CFStringGetTypeID() && count < 16 &&
+                data_of(device, "RealMLX5VfCounters", (uint8_t *)&counters, sizeof(counters)) == sizeof(counters)) {
+                struct rdma_row *row = &rows[count++];
+                char who[64] = "";
+                CFStringGetCString(owner, who, (CFIndex)sizeof(who), kCFStringEncodingUTF8);
+                snprintf(row->vf, sizeof(row->vf), "%lld", number_of(device, "RealMLX5VfIndex", NULL));
+                snprintf(row->who, sizeof(row->who), "%s",
+                         !strcmp(who, "realmlx5-vf-self")   ? "host"
+                         : !strcmp(who, "realmlx5-vf-kext") ? "guest"
+                         : !strcmp(who, "realmlx5-vf-dext") ? "guest-dext"
+                                                            : "reserved");
+                CFTypeRef named = IORegistryEntrySearchCFProperty(
+                    device, kIOServicePlane, CFSTR("RealMLX5AddressInterface"), NULL, kIORegistryIterateRecursively);
+                if (named && CFGetTypeID(named) == CFStringGetTypeID())
+                    CFStringGetCString(named, row->interface, (CFIndex)sizeof(row->interface), kCFStringEncodingUTF8);
+                if (named) CFRelease(named);
+                if (!row->interface[0]) snprintf(row->interface, sizeof(row->interface), "-");
+                row->at[0] = counters.rdma_rx_bytes;
+                row->at[1] = counters.rdma_tx_bytes;
+                row->at[2] = counters.rx_bytes;
+                row->at[3] = counters.tx_bytes;
+            }
+            if (owner) CFRelease(owner);
+            IOObjectRelease(device);
+        }
+        IOObjectRelease(iterator);
+    }
+    (void)ports(rdma_own, rows);
+}
+/* realmlx5 ports: the names of the ports this driver runs. */
+static int ports_name(io_service_t port, io_registry_entry_t nub, const char *name, void *context) {
+    (void)port;
+    (void)nub;
+    (void)context;
+    if (name[0] && name[0] != '(') printf("%s\n", name);
+    return 0;
+}
+/* A string of a dictionary, copied out; empty when it has none. */
+static void dictionary_string(CFDictionaryRef from, CFStringRef key, char *out, size_t room) {
+    out[0] = 0;
+    CFTypeRef value = from ? CFDictionaryGetValue(from, key) : NULL;
+    if (value && CFGetTypeID(value) == CFStringGetTypeID())
+        CFStringGetCString(value, out, (CFIndex)room, kCFStringEncodingUTF8);
+}
+/* The UUID the linker gave a program file, as text; empty when it cannot be read. */
+static void file_uuid(const char *path, char *out, size_t room) {
+    out[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    uint8_t head[4096];
+    long at = 0;
+    size_t got = fread(head, 1, sizeof(head), f);
+    /* A file for several machines: this one's part is the first that is 64-bit ARM. */
+    if (got >= sizeof(struct fat_header) &&
+        OSSwapBigToHostInt32(((struct fat_header *)(void *)head)->magic) == FAT_MAGIC) {
+        const uint32_t count = OSSwapBigToHostInt32(((struct fat_header *)(void *)head)->nfat_arch);
+        for (uint32_t i = 0; i < count && sizeof(struct fat_header) + (i + 1) * sizeof(struct fat_arch) <= got; ++i) {
+            const struct fat_arch *arch =
+                (const struct fat_arch *)(const void *)(head + sizeof(struct fat_header) + i * sizeof(*arch));
+            if (OSSwapBigToHostInt32((uint32_t)arch->cputype) == (uint32_t)CPU_TYPE_ARM64) {
+                at = (long)OSSwapBigToHostInt32(arch->offset);
+                break;
+            }
+        }
+        got = !fseek(f, at, SEEK_SET) ? fread(head, 1, sizeof(head), f) : 0;
+    }
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)(const void *)head;
+    if (got >= sizeof(*mh) && mh->magic == MH_MAGIC_64) {
+        size_t offset = sizeof(*mh);
+        for (uint32_t i = 0; i < mh->ncmds && offset + sizeof(struct load_command) <= got; ++i) {
+            const struct load_command *lc = (const struct load_command *)(const void *)(head + offset);
+            if (lc->cmd == LC_UUID && offset + sizeof(struct uuid_command) <= got) {
+                const uint8_t *u = ((const struct uuid_command *)(const void *)lc)->uuid;
+                snprintf(out, room, "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1],
+                         u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+                break;
+            }
+            if (!lc->cmdsize) break;
+            offset += lc->cmdsize;
+        }
+    }
+    fclose(f);
+}
+/* realmlx5 version: this tool, the driver installed and the driver loaded, and whether they are one build. */
+static int version(void) {
+    static const char bundle[] = "/Library/Extensions/RealMLX5CX5Native.kext";
+    char installed_version[64], installed_revision[64], installed_uuid[40], loaded_version[64] = "",
+                                                                            loaded_uuid[40] = "";
+    printf("tool       %s (source %s)\n", REALMLX5_VERSION, REALMLX5_SOURCE_REVISION);
+    /* Installed: what the bundle on disk says of itself. */
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)bundle, (CFIndex)strlen(bundle), true);
+    CFDictionaryRef info = url ? CFBundleCopyInfoDictionaryInDirectory(url) : NULL;
+    dictionary_string(info, CFSTR("RealMLX5Version"), installed_version, sizeof(installed_version));
+    dictionary_string(info, CFSTR("RealMLX5SourceRevision"), installed_revision, sizeof(installed_revision));
+    file_uuid("/Library/Extensions/RealMLX5CX5Native.kext/Contents/MacOS/RealMLX5CX5Native", installed_uuid,
+              sizeof(installed_uuid));
+    if (info)
+        printf("installed  %s (source %s) %s\n", installed_version[0] ? installed_version : "?",
+               installed_revision[0] ? installed_revision : "?", installed_uuid[0] ? installed_uuid : "");
+    else
+        printf("installed  no driver in /Library/Extensions\n");
+    /* Loaded: what the kernel says it is running. */
+    const void *names[] = {CFSTR("org.pancakes.realmlx5")};
+    const void *wanted[] = {CFSTR("CFBundleVersion"), CFSTR("OSBundleUUID")};
+    CFArrayRef ids = CFArrayCreate(NULL, names, 1, &kCFTypeArrayCallBacks);
+    CFArrayRef keys = CFArrayCreate(NULL, wanted, 2, &kCFTypeArrayCallBacks);
+    CFDictionaryRef all = ids && keys ? KextManagerCopyLoadedKextInfo(ids, keys) : NULL;
+    CFDictionaryRef one = all ? CFDictionaryGetValue(all, names[0]) : NULL;
+    const int loaded = one && CFGetTypeID(one) == CFDictionaryGetTypeID();
+    if (loaded) {
+        dictionary_string(one, CFSTR("CFBundleVersion"), loaded_version, sizeof(loaded_version));
+        CFTypeRef uuid = CFDictionaryGetValue(one, CFSTR("OSBundleUUID"));
+        if (uuid && CFGetTypeID(uuid) == CFDataGetTypeID() && CFDataGetLength(uuid) == 16) {
+            const uint8_t *u = CFDataGetBytePtr(uuid);
+            snprintf(loaded_uuid, sizeof(loaded_uuid),
+                     "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1], u[2], u[3],
+                     u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+        }
+        printf("loaded     kernel extension %s %s\n", loaded_version, loaded_uuid);
+    } else
+        printf("loaded     no realmlx5 driver is loaded\n");
+    /* What differs, said plainly. */
+    int differs = 0;
+    if (info && loaded && installed_uuid[0] && loaded_uuid[0] && strcmp(installed_uuid, loaded_uuid)) {
+        printf("The driver installed is not the one loaded: it takes over at the next restart, once macOS has been\n"
+               "allowed to load it (System Settings > Privacy & Security).\n");
+        differs = 1;
+    }
+    if (info && (strcmp(installed_version, REALMLX5_VERSION) ||
+                 (installed_revision[0] && strcmp(installed_revision, REALMLX5_SOURCE_REVISION)))) {
+        printf("This tool and the driver installed are from different builds: a command one has the other may not.\n");
+        differs = 1;
+    }
+    if (info) CFRelease(info);
+    if (url) CFRelease(url);
+    if (all) CFRelease(all);
+    if (ids) CFRelease(ids);
+    if (keys) CFRelease(keys);
+    return differs || !info || !loaded ? 1 : 0;
+}
+/* realmlx5 rdma procs: every holder of each port's RDMA device and what it has made, from the table the
+ * driver leaves once a second. */
+static int holders_show(io_service_t port, io_registry_entry_t nub, const char *name, void *context) {
+    int *state = context; /* [0] rows shown, [1] a driver that has the table was seen */
+    int found = 0;
+    (void)nub;
+    const long long total = number_of(port, "RealMLX5RdmaHolderCount", &found);
+    struct realmlx5_holder_report *rows = calloc(REALMLX5_HOLDER_REPORT_MAX, sizeof(*rows));
+    if (!rows) return 1;
+    const size_t count =
+        data_of(port, "RealMLX5RdmaHolders", (uint8_t *)rows, REALMLX5_HOLDER_REPORT_MAX * sizeof(*rows)) /
+        sizeof(*rows);
+    if (found) state[1] = 1;
+    for (size_t i = 0; i < count; ++i) {
+        const struct realmlx5_holder_report *r = &rows[i];
+        char owner[40], who[17];
+        memcpy(who, r->name, 16);
+        who[16] = 0;
+        if (r->pid)
+            snprintf(owner, sizeof(owner), "%d %s", r->pid, who);
+        else
+            snprintf(owner, sizeof(owner), "kernel");
+        if (!state[0]++)
+            printf("%-6s %-28s %-8s %5s %5s %5s %5s %6s %14s %14s\n", "port", "process", "through", "PDs", "CQs", "QPs",
+                   "SRQs", "MRs", "registered MiB", "wired MiB");
+        printf("%-6s %-28s %-8s %5u %5u %5u %5u %6u", name, owner, r->channel ? "channel" : "verbs", r->pds, r->cqs,
+               r->qps, r->srqs, r->mrs);
+        if (r->channel)
+            printf(" %14s %14s\n", "-", "-");
+        else
+            printf(" %14.1f %14.1f\n", (double)r->registered_bytes / 1048576.0, (double)r->pinned_bytes / 1048576.0);
+    }
+    if (found && total > (long long)count)
+        printf("%-6s and %lld more holders than the table holds\n", name, total - (long long)count);
+    free(rows);
+    return 0;
+}
+static int rdma_procs(void) {
+    int state[2] = {0, 0};
+    if (ports(holders_show, state) < 0) {
+        fprintf(stderr, "no realmlx5 port\n");
+        return 1;
+    }
+    if (!state[0])
+        printf("%s\n", state[1] ? "no process holds an RDMA device"
+                                : "no process holds an RDMA device, or the driver loaded is from before this table");
+    return 0;
+}
+/* realmlx5 rdma qp: every RDMA queue pair each port's driver holds, from the table it leaves once a second:
+ * who made it, where it is connected, and how fast its owner is moving data through it, between two tables. */
+struct qp_table {
+    char port[24];
+    unsigned count;
+    long long total;
+    struct realmlx5_qp_report qp[REALMLX5_QP_REPORT_MAX];
+};
+struct qp_tables {
+    struct qp_table *table;
+    unsigned ports;
+    int reported;
+};
+static int qp_collect(io_service_t port, io_registry_entry_t nub, const char *name, void *context) {
+    struct qp_tables *all = context;
+    int found = 0;
+    (void)nub;
+    const long long total = number_of(port, "RealMLX5RdmaQpCount", &found);
+    if (all->ports >= 16) return 0;
+    struct qp_table *t = &all->table[all->ports++];
+    snprintf(t->port, sizeof(t->port), "%s", name);
+    t->total = found ? total : 0;
+    t->count = (unsigned)(data_of(port, "RealMLX5RdmaQps", (uint8_t *)t->qp, sizeof(t->qp)) / sizeof(t->qp[0]));
+    /* A driver that says its version is one that leaves the table, when it holds a queue pair. */
+    CFTypeRef says = IORegistryEntryCreateCFProperty(port, CFSTR("RealMLX5Version"), NULL, 0);
+    if (found || says) all->reported = 1;
+    if (says) CFRelease(says);
+    return 0;
+}
+static int rdma_qp(long seconds, long count) {
+    static const char *const types[] = {"RC", "UC", "UD", "XRC-ini", "XRC-tgt", "DC-ini", "DC-tgt"};
+    static const char *const states[] = {"reset", "init", "rtr", "rts", "sqd", "sqe", "error"};
+    /* The driver leaves a port's table once a second, so a rate is taken between two of its tables, each timed
+     * when it was first seen here: the property is looked at ten times a second for that. `from` is the table
+     * the last shown rates ended on. */
+    struct qp_track {
+        struct qp_table from, last;
+        double from_at, last_at;
+        int used, timed, reported;
+    } *track = calloc(16, sizeof(*track));
+    struct qp_tables seen = {calloc(16, sizeof(struct qp_table)), 0, 0};
+    struct timespec t;
+    if (!track || !seen.table) return 1;
+    if (ports(qp_collect, &seen) < 0) {
+        fprintf(stderr, "no realmlx5 port\n");
+        return 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    double due = (double)t.tv_sec + (double)t.tv_nsec / 1e9 + (double)seconds;
+    /* A table every SECONDS, each with the rates since the one before, until interrupted or COUNT are shown. */
+    for (long tables = 0; !count || tables < count;) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        const double at = (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+        for (unsigned p = 0; p < seen.ports; ++p) {
+            const struct qp_table *now = &seen.table[p];
+            struct qp_track *one = NULL;
+            for (unsigned k = 0; k < 16 && !one; ++k)
+                if (!track[k].used || !strcmp(track[k].last.port, now->port)) one = &track[k];
+            if (!one) continue;
+            const int first = !one->used;
+            one->reported = seen.reported;
+            if (!first && one->last.count == now->count && one->last.total == now->total &&
+                !memcmp(one->last.qp, now->qp, now->count * sizeof(now->qp[0])))
+                continue;
+            one->last = *now;
+            one->last_at = at;
+            one->used = 1;
+            /* The first table was there already: when it was left is not known, so rates start from the next. */
+            if (first || !one->timed) {
+                one->from = *now;
+                one->from_at = at;
+                one->timed = !first;
+            }
+        }
+        if (at < due) {
+            usleep(100000);
+            seen.ports = 0;
+            seen.reported = 0;
+            (void)ports(qp_collect, &seen);
+            continue;
+        }
+        due += (double)seconds;
+        unsigned shown = 0;
+        int reported = 0;
+        for (unsigned p = 0; p < 16 && track[p].used; ++p) {
+            struct qp_track *one = &track[p];
+            const struct qp_table *table = &one->last, *old = &one->from;
+            const double passed = one->last_at - one->from_at;
+            reported |= one->reported;
+            for (unsigned i = 0; i < table->count; ++i) {
+                const struct realmlx5_qp_report *q = &table->qp[i], *was_q = NULL;
+                for (unsigned j = 0; j < old->count; ++j)
+                    if (old->qp[j].qpn == q->qpn && old->qp[j].pid == q->pid) was_q = &old->qp[j];
+                if (!shown++)
+                    printf("%-6s %-8s %-8s %-7s %-6s %-7s %-24s %10s %10s %14s\n", "port", "qp", "peer qp", "type",
+                           "state", "posts", "owner", "out Gbit/s", "in Gbit/s", "requests");
+                char owner[40], qpn[16], peer[16];
+                char name[17];
+                memcpy(name, q->name, 16);
+                name[16] = 0;
+                if (q->pid)
+                    snprintf(owner, sizeof(owner), "%d %s", q->pid, name);
+                else
+                    snprintf(owner, sizeof(owner), "kernel");
+                snprintf(qpn, sizeof(qpn), q->qpn ? "0x%x" : "-", q->qpn);
+                snprintf(peer, sizeof(peer), q->remote_qpn ? "0x%x" : "-", q->remote_qpn);
+                const double out = was_q && q->out_bytes >= was_q->out_bytes && passed > 0
+                                       ? (double)(q->out_bytes - was_q->out_bytes) * 8 / passed / 1e9
+                                       : 0;
+                const double in = was_q && q->in_bytes >= was_q->in_bytes && passed > 0
+                                      ? (double)(q->in_bytes - was_q->in_bytes) * 8 / passed / 1e9
+                                      : 0;
+                printf("%-6s %-8s %-8s %-7s %-6s %-7s %-24s %10.2f %10.2f %14llu\n", table->port, qpn, peer,
+                       q->type < 7 ? types[q->type] : "?", q->state < 7 ? states[q->state] : "?",
+                       q->direct ? "direct" : "kernel", owner, out, in, (unsigned long long)q->requests);
+            }
+            if (table->total > (long long)table->count)
+                printf("%-6s and %lld more queue pairs than the table holds\n", table->port,
+                       table->total - (long long)table->count);
+            /* This table is the next one's starting point. */
+            if (one->timed && one->last_at > one->from_at) {
+                one->from = one->last;
+                one->from_at = one->last_at;
+            }
+        }
+        /* None now, or a driver from before the table, which never leaves one. */
+        if (!shown)
+            printf("no RDMA queue pairs%s\n", reported ? "" : " (or the driver loaded is from before this table)");
+        printf("\n");
+        fflush(stdout);
+        ++tables;
+    }
+    printf("out: sends and writes its owner asked for; in: reads it asked for. What a peer writes into or reads\n"
+           "from the owner's memory is counted for the whole function by `realmlx5 rdma`, not for a queue pair.\n");
+    free(track);
+    free(seen.table);
+    return 0;
+}
+static int rdma(int argc, char **argv) {
+    static const char usage[] =
+        "usage: realmlx5 rdma [SECONDS [COUNT]] | realmlx5 rdma qp [SECONDS [COUNT]] | realmlx5 rdma procs\n"
+        "  qp: every RDMA queue pair, the process that made it and its rate over SECONDS (2)\n"
+        "  the rate of RDMA, and of everything, in and out of each function, every SECONDS\n"
+        "  (2 when not given, 1 to 3600) until interrupted or COUNT readings are shown\n";
+    long seconds = 2, count = 0;
+    char *end = NULL;
+    if (argc == 3 && !strcmp(argv[2], "procs")) return rdma_procs();
+    if (argc >= 3 && !strcmp(argv[2], "qp")) {
+        if (argc > 5 || (argc >= 4 && ((seconds = strtol(argv[3], &end, 10)) < 1 || seconds > 3600 || *end)) ||
+            (argc == 5 && ((count = strtol(argv[4], &end, 10)) < 1 || *end))) {
+            fputs(usage, stderr);
+            return 2;
+        }
+        return rdma_qp(seconds, count);
+    }
+    if (argc > 4 || (argc >= 3 && ((seconds = strtol(argv[2], &end, 10)) < 1 || seconds > 3600 || *end)) ||
+        (argc == 4 && ((count = strtol(argv[3], &end, 10)) < 1 || *end))) {
+        fputs(usage, stderr);
+        return 2;
+    }
+    /* The driver refreshes a function's counters every few seconds and not all at once, so a rate is taken
+     * between two refreshes of that function, timed when each was first seen: the readings are looked at
+     * ten times a second for that. `from` is the refresh the last shown rate ended on. */
+    struct rdma_track {
+        struct rdma_row last;
+        /* Each count by itself: a function's own counts are separate properties, not refreshed together. */
+        uint64_t from[4];
+        double from_at[4], last_at[4], rate[4];
+        int changed[4];
+    } track[16];
+    struct rdma_row now[16];
+    struct timespec t;
+    memset(track, 0, sizeof(track));
+    rdma_read(now);
+    if (!now[0].who[0]) {
+        fprintf(stderr, "realmlx5: no function here has its RDMA counted: a virtual function counts its own, and a\n"
+                        "physical function's driver counts its virtual functions'\n");
+        return 1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    double due = (double)t.tv_sec + (double)t.tv_nsec / 1e9 + (double)seconds;
+    for (long shown = 0; !count || shown < count;) {
+        usleep(100000);
+        rdma_read(now);
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        const double at = (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+        for (unsigned i = 0; i < 16 && now[i].who[0]; ++i) {
+            /* The same function as before: functions come and go between readings. */
+            struct rdma_track *one = NULL;
+            for (unsigned j = 0; j < 16 && !one; ++j)
+                if (!track[j].last.who[0] ||
+                    (!strcmp(track[j].last.vf, now[i].vf) && !strcmp(track[j].last.interface, now[i].interface)))
+                    one = &track[j];
+            if (!one) continue;
+            if (!one->last.who[0]) {
+                one->last = now[i];
+                continue; /* first sight: when these were refreshed is not known */
+            }
+            for (unsigned k = 0; k < 4; ++k) {
+                if (one->last.at[k] == now[i].at[k]) continue;
+                one->last.at[k] = now[i].at[k];
+                one->last_at[k] = at;
+                if (!one->changed[k]) {
+                    one->from[k] = now[i].at[k];
+                    one->from_at[k] = at;
+                }
+                one->changed[k] = 1;
+            }
+        }
+        if (at < due) continue;
+        due += (double)seconds;
+        double sum[4] = {0, 0, 0, 0};
+        unsigned rows = 0;
+        printf("%-4s %-10s %-10s %12s %12s %12s %12s   Gbit/s\n", "VF", "for", "interface", "RDMA in", "RDMA out",
+               "all in", "all out");
+        for (unsigned i = 0; i < 16 && track[i].last.who[0]; ++i) {
+            struct rdma_track *one = &track[i];
+            for (unsigned k = 0; k < 4; ++k) {
+                if (one->changed[k] && one->last_at[k] > one->from_at[k]) {
+                    one->rate[k] = one->last.at[k] >= one->from[k] ? (double)(one->last.at[k] - one->from[k]) * 8 /
+                                                                         (one->last_at[k] - one->from_at[k]) / 1e9
+                                                                   : 0;
+                    one->from[k] = one->last.at[k];
+                    one->from_at[k] = one->last_at[k];
+                } else if (at - one->last_at[k] > 4 + (double)seconds)
+                    one->rate[k] = 0; /* nothing moved for a while: idle, not a rate still to come */
+            }
+            printf("%-4s %-10s %-10s", one->last.vf, one->last.who, one->last.interface);
+            for (unsigned k = 0; k < 4; ++k) {
+                sum[k] += one->rate[k];
+                printf(" %12.2f", one->rate[k]);
+            }
+            printf("\n");
+            ++rows;
+        }
+        if (rows > 1) printf("%-26s %12.2f %12.2f %12.2f %12.2f\n", "together", sum[0], sum[1], sum[2], sum[3]);
+        printf("\n");
+        fflush(stdout);
+        ++shown;
+    }
+    return 0;
+}
+static int sriov(int argc, char **argv) {
+    static const char usage[] =
+        "usage: realmlx5 sriov [enN] | list | create enN COUNT [host|guest|reserved ...] [vectors=N] | "
+        "remove enN | mac enN VF ADDRESS | link enN VF up|down|auto | vlan enN VF ID|off [PRIORITY] | "
+        "spoofcheck enN VF on|off | rate enN VF MBIT|off [SHARE]\n";
+    if (argc == 3 && !strcmp(argv[2], "list")) return sriov_list();
+    if (argc >= 5 && !strcmp(argv[2], "create")) {
+        char *end = NULL;
+        const unsigned long count = strtoul(argv[4], &end, 10);
+        uint64_t owners = 0;
+        unsigned last = REALMLX5_SRIOV_OWNER_SELF;
+        if (argc > 5 && !strncmp(argv[argc - 1], "vectors=", 8)) {
+            char *rest = NULL;
+            const unsigned long vectors = strtoul(argv[argc - 1] + 8, &rest, 10);
+            if (!rest || *rest || !argv[argc - 1][8] || vectors == 1 || vectors > 8) {
+                fputs(usage, stderr);
+                return 2;
+            }
+            owners |= (uint64_t)(vectors + 1) << 16;
+            --argc;
+        }
+        if (!end || *end || count < 1 || count > REALMLX5_SRIOV_MAX_VFS || (unsigned long)argc > 5 + count) {
+            fputs(usage, stderr);
+            return 2;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            if (5 + i < (unsigned)argc) {
+                const int named = realmlx5_sriov_owner_named(argv[5 + i], strlen(argv[5 + i]));
+                if (named < 0) {
+                    fputs(usage, stderr);
+                    return 2;
+                }
+                last = (unsigned)named;
+            }
+            owners |= (uint64_t)last << (2 * i);
+        }
+        return sriov_ask_port(argv[3], realmlx5_sriov_command(REALMLX5_SRIOV_CREATE, (unsigned)count, owners),
+                              "create");
+    }
+    if (argc == 4 && !strcmp(argv[2], "remove"))
+        return sriov_ask_port(argv[3], realmlx5_sriov_command(REALMLX5_SRIOV_REMOVE, 0, 0), "remove");
+#if REALMLX5_DEBUG
+    if (argc == 6 && !strcmp(argv[2], "raw")) return sriov_raw(argv[3], argv[4], argv[5]);
+#endif
+    if ((argc == 6 || argc == 7) && !strcmp(argv[2], "rate")) {
+        char *end = NULL;
+        const unsigned long vf = strtoul(argv[4], &end, 10);
+        if (!end || *end || vf >= REALMLX5_SRIOV_MAX_VFS) {
+            fputs(usage, stderr);
+            return 2;
+        }
+        unsigned long most = 0, share = 0;
+        if (strcmp(argv[5], "off")) {
+            most = strtoul(argv[5], &end, 10);
+            if (!end || *end || most > 0xffffffffUL) {
+                fprintf(stderr, "realmlx5: a rate is in Mbit/s (0 for no ceiling), or off\n");
+                return 2;
+            }
+        }
+        if (argc == 7) {
+            share = strtoul(argv[6], &end, 10);
+            if (!end || *end || share > 0xffff) {
+                fprintf(stderr, "realmlx5: a share is a small whole number\n");
+                return 2;
+            }
+        }
+        return sriov_ask_port(
+            argv[3], realmlx5_sriov_command(REALMLX5_SRIOV_RATE, (unsigned)vf, (uint64_t)share << 32 | most), "rate");
+    }
+    if ((argc == 6 || argc == 7) && (!strcmp(argv[2], "vlan") || !strcmp(argv[2], "spoofcheck"))) {
+        char *end = NULL;
+        const unsigned long vf = strtoul(argv[4], &end, 10);
+        if (!end || *end || vf >= REALMLX5_SRIOV_MAX_VFS) {
+            fputs(usage, stderr);
+            return 2;
+        }
+        if (!strcmp(argv[2], "spoofcheck")) {
+            const int on = !strcmp(argv[5], "on") ? 1 : !strcmp(argv[5], "off") ? 0 : -1;
+            if (on < 0 || argc != 6) {
+                fputs(usage, stderr);
+                return 2;
+            }
+            return sriov_ask_port(argv[3], realmlx5_sriov_command(REALMLX5_SRIOV_SPOOF, (unsigned)vf, (uint64_t)on),
+                                  "spoofcheck");
+        }
+        unsigned long vlan = 0, priority = 0;
+        if (strcmp(argv[5], "off")) {
+            vlan = strtoul(argv[5], &end, 10);
+            if (!end || *end || vlan < 1 || vlan > 4094) {
+                fprintf(stderr, "realmlx5: a VLAN is 1 to 4094, or off\n");
+                return 2;
+            }
+            if (argc == 7) {
+                priority = strtoul(argv[6], &end, 10);
+                if (!end || *end || priority > 7) {
+                    fprintf(stderr, "realmlx5: a priority is 0 to 7\n");
+                    return 2;
+                }
+            }
+        } else if (argc == 7) {
+            fputs(usage, stderr);
+            return 2;
+        }
+        return sriov_ask_port(argv[3], realmlx5_sriov_command(REALMLX5_SRIOV_VLAN, (unsigned)vf, vlan | priority << 12),
+                              "vlan");
+    }
+    if (argc == 6 && (!strcmp(argv[2], "mac") || !strcmp(argv[2], "link"))) {
+        char *end = NULL;
+        const unsigned long vf = strtoul(argv[4], &end, 10);
+        if (!end || *end || vf >= REALMLX5_SRIOV_MAX_VFS) {
+            fputs(usage, stderr);
+            return 2;
+        }
+        if (!strcmp(argv[2], "link")) {
+            const unsigned admin = !strcmp(argv[5], "down")   ? REALMLX5_VPORT_DOWN
+                                   : !strcmp(argv[5], "up")   ? REALMLX5_VPORT_UP
+                                   : !strcmp(argv[5], "auto") ? REALMLX5_VPORT_FOLLOW
+                                                              : 3;
+            if (admin == 3) {
+                fputs(usage, stderr);
+                return 2;
+            }
+            return sriov_ask_port(argv[3], realmlx5_sriov_command(REALMLX5_SRIOV_LINK, (unsigned)vf, admin), "link");
+        }
+        unsigned b[6];
+        char extra;
+        uint64_t mac = 0;
+        if (sscanf(argv[5], "%2x:%2x:%2x:%2x:%2x:%2x%c", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &extra) != 6) {
+            fputs(usage, stderr);
+            return 2;
+        }
+        for (unsigned i = 0; i < 6; ++i)
+            mac = mac << 8 | (b[i] & 0xff);
+        if (!realmlx5_sriov_mac_usable(mac)) {
+            fprintf(stderr, "realmlx5: %s is a group address or zero\n", argv[5]);
+            return 2;
+        }
+        return sriov_ask_port(argv[3], realmlx5_sriov_command(REALMLX5_SRIOV_MAC, (unsigned)vf, mac), "mac");
+    }
+    if (argc > 3 || (argc == 3 && argv[2][0] == '-')) {
+        fputs(usage, stderr);
+        return 2;
+    }
+    if (ports(sriov_show, argc == 3 ? argv[2] : NULL) < 0) {
+        fprintf(stderr, "no realmlx5 port\n");
+        return 1;
+    }
+    return 0;
+}
+/* The first word chooses the command; tools/realmlx5-help.txt lists them. */
 int main(int argc, char **argv) {
+    if (argc < 2) {
+        fputs(realmlx5_help_text, stderr);
+        return 2;
+    }
+    if (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
+        fputs(realmlx5_help_text, stdout);
+        return 0;
+    }
+    if (!strcmp(argv[1], "version") || !strcmp(argv[1], "--version")) return version();
+    if (!strcmp(argv[1], "ports")) return ports(ports_name, NULL) < 0 ? 1 : 0;
     if (argc >= 2 && !strcmp(argv[1], "set")) return realmlx5_set_main(argc - 1, argv + 1);
     if (argc >= 2 && !strcmp(argv[1], "bond")) return realmlx5_bond_main(argc - 1, argv + 1);
     if (argc >= 2 && !strcmp(argv[1], "hairpin")) return realmlx5_hairpin_main(argc - 1, argv + 1);
     if (argc >= 2 && !strcmp(argv[1], "stats")) return stats(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "sriov")) return sriov(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "rdma")) return rdma(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "check")) {
         argv[1] = "realmlx5 check"; // the name its usage line prints
         return realmlx5_check_main(argc - 1, argv + 1);
@@ -1109,15 +2017,18 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "odp")) return ports(odp_show, argc >= 3 ? argv[2] : NULL) < 0;
     static const char *const changes[] = {"pause", "pfc", "prio", "ets", "speed", "autoneg", "fec", "link", "cc"};
     const int reg = argc >= 4 && !strcmp(argv[1], "reg");
+    const int cap = argc >= 4 && !strcmp(argv[1], "caps");
     int changing = 0;
     if (argc >= 4)
         for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); ++i)
             changing |= !strcmp(argv[1], changes[i]);
-    if (!(argc == 3 && !strcmp(argv[1], "show")) && !reg && !changing) {
+    if (!(argc == 3 && !strcmp(argv[1], "show")) && !reg && !cap && !changing) {
         fprintf(stderr,
                 "usage: realmlx5 show enN | recover [enN | auto on|off] | dcqcn [enN [np|rp NAME=VALUE ...]] | reg enN "
-                "ID [BYTES [HEX]] | pause|pfc|prio|ets|speed|autoneg|fec|link|cc enN ... | "
-                "set|stats|bond|hairpin|check ...\n");
+                "ID [BYTES [HEX]] | caps enN TYPE [max] [steering] | pause|pfc|prio|ets|speed|autoneg|fec|link|cc enN "
+                "... | "
+                "set|stats|rdma|sriov|bond|hairpin|check|version|ports ...\n"
+                "realmlx5 help lists every command\n");
         return 2;
     }
     struct realmlx5_devx devx;
@@ -1131,7 +2042,20 @@ int main(int argc, char **argv) {
     int result;
     if (changing) {
         result = change(&devx, argv[1], argc - 3, argv + 3);
-        if (result == 2) fprintf(stderr, "realmlx5 %s: not understood; see the top of tools/realmlx5.c\n", argv[1]);
+        if (result == 2) fprintf(stderr, "realmlx5 %s: not understood; see realmlx5 help\n", argv[1]);
+    } else if (cap) {
+        /* The card shows software-owned flow tables and steering memory
+         * only to a connection that asked for steering. */
+        int maximum = 0, failed = 0;
+        for (int i = 4; i < argc; ++i) {
+            uint32_t status = 0;
+            if (!strcmp(argv[i], "max")) maximum = 1;
+            if (!strcmp(argv[i], "steering") && (realmlx5_devx_steering(&devx, &status) || status)) {
+                fprintf(stderr, "realmlx5 caps: the driver refused steering (status %u)\n", status);
+                failed = 1;
+            }
+        }
+        result = failed ? 1 : caps(&devx, (unsigned)strtoul(argv[3], NULL, 0), maximum);
     } else if (reg) {
         uint8_t r[256], select[256];
         const unsigned id = (unsigned)strtoul(argv[3], NULL, 0);

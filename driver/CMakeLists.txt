@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # The kernel extension and the verbs provider.
 
 # ---- kernel extension -------------------------------------------------------
@@ -9,9 +10,23 @@ set(KEXT_SOURCES
   kext/kernel_hca.cpp kext/apple_umem.cpp kext/registered_memory.cpp
   common/cx5_ethernet.cpp common/cx5_ethernet_queue.cpp common/cx5_ethernet_frame.cpp
   kext/apple_data_verbs.cpp kext/apple_provider.cpp kext/cq_mapping.cpp
-  kext/rdma_network.cpp kext/RealMLX5CX5Native.cpp kext/RealMLX5UserClient.cpp kext/module.cpp
+  kext/rdma_network.cpp kext/rx_loan_pool.cpp kext/RealMLX5CX5Native.cpp kext/RealMLX5UserClient.cpp kext/module.cpp
   common/cx5_protocol.cpp common/cx5_verbs.cpp
   kext/ethernet_capabilities.cpp kext/ethernet_controller.cpp)
+
+# Virtual functions (SR-IOV) are in the one build that is shipped. Making
+# them reaches into the PCI family's private records, whose layout belongs to
+# a macOS build: the code checks the build when asked to make any and refuses
+# on one it does not know, so a Mac that never asks is not touched by it.
+# -DREALMLX5_SRIOV=OFF still builds without it, to tell a fault apart.
+option(REALMLX5_SRIOV "Build the virtual-function (SR-IOV) code" ON)
+if(REALMLX5_SRIOV)
+  set(REALMLX5_SRIOV_VALUE 1)
+  set(REALMLX5_SRIOV_BUNDLE --sriov)
+else()
+  set(REALMLX5_SRIOV_VALUE 0)
+  set(REALMLX5_SRIOV_BUNDLE)
+endif()
 
 if(NOT REALMLX5_SDK_VERSION MATCHES "^27\\.")
   message(WARNING "The kernel extension is pinned to the macOS 27 SDK (found ${REALMLX5_SDK_VERSION}); it is not built. The rest is.")
@@ -30,6 +45,7 @@ else()
               -fcheck-new
               -fno-exceptions -fno-rtti -DKERNEL -DKERNEL_PRIVATE
               "-DREALMLX5_VERSION=\"${REALMLX5_VERSION}\"" "-DREALMLX5_KEXT_VERSION=\"${REALMLX5_KEXT_VERSION}\""
+              -DREALMLX5_SRIOV=${REALMLX5_SRIOV_VALUE} -DREALMLX5_DEBUG=${REALMLX5_DEBUG_VALUE}
               -include ${CMAKE_CURRENT_SOURCE_DIR}/kext/apple_vm_abi.hpp
               -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations
               -I${CMAKE_CURRENT_SOURCE_DIR}/common -I${CMAKE_CURRENT_SOURCE_DIR}/abi
@@ -45,7 +61,7 @@ else()
   set(KEXT ${CMAKE_BINARY_DIR}/RealMLX5CX5Native.kext)
   add_custom_command(OUTPUT ${KEXT}/Contents/MacOS/RealMLX5CX5Native ${KEXT}/Contents/Info.plist
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/kext_bundle.py --out ${KEXT} --sdk ${REALMLX5_SDK}
-            --version ${REALMLX5_KEXT_VERSION} --display-version ${REALMLX5_VERSION} --revision-file ${REALMLX5_REVISION_FILE} ${KEXT_OBJECTS}
+            --version ${REALMLX5_KEXT_VERSION} --display-version ${REALMLX5_VERSION} --revision-file ${REALMLX5_REVISION_FILE} ${REALMLX5_SRIOV_BUNDLE} ${KEXT_OBJECTS}
     DEPENDS ${KEXT_OBJECTS} ${CMAKE_SOURCE_DIR}/tools/kext_bundle.py ${REALMLX5_REVISION_FILE}
     COMMENT "Kernel extension bundle" VERBATIM)
   add_custom_target(kext ALL DEPENDS ${KEXT}/Contents/MacOS/RealMLX5CX5Native)

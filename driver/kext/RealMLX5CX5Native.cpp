@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "RealMLX5CX5Native.hpp"
 #include <sys/mbuf.h>
 #include <string.h>
@@ -13,12 +14,17 @@ extern "C" errno_t mbuf_set_lro_info(mbuf_t, uint8_t, uint8_t) __attribute__((we
 #include "ethernet_capabilities.hpp"
 #include "managed_scope_evidence.hpp"
 #include "managed_scope_pair.hpp"
+#include "managed_scope_single.hpp"
 #include "apple_registration.hpp"
 #include "apple_build.hpp"
 #include "RealMLX5UserClient.hpp"
 #include "realmlx5_devx.h"
 #include "cx5_lag.hpp"
+#include "realmlx5_sriov.h"
+#include "realmlx5_sriov_nub.hpp"
+#include "rx_loan_pool.hpp"
 #include <libkern/c++/OSString.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOUserClient.h>
@@ -32,8 +38,140 @@ extern "C" errno_t mbuf_set_lro_info(mbuf_t, uint8_t, uint8_t) __attribute__((we
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
+#include "send_map.hpp"
 
-OSDefineMetaClassAndStructors(RealMLX5CX5Native, IOService) static uint64_t uptime_nanoseconds();
+// The kept mappings of cx5::SendMap (send_map.hpp): behind an IOMMU, pages of
+// the network stack's stay mapped for the card after a send, so that the
+// next send from the same page needs neither a copy nor a mapping. It was
+// as fast as the copy (51 Gbit/s against 52 on the ConnectX-5 Ex), and it is
+// DISABLED because it is unsafe: the driver does not own those pages, the
+// kernel gives it no word when the stack frees one, and a page freed while
+// still mapped panics the machine ("pmap_recycle_page: page ... is
+// referenced", ConnectX-5 Ex behind Thunderbolt, macOS 26C62, 2026-12-28,
+// in a single-stream receive that followed heavy sends). No idle time makes
+// that safe, only rarer. The code is kept, built and tested, for the day
+// the stack offers a way to hold or be told about its pages. Building with
+// -DREALMLX5_SEND_MAP_CACHE=1 starts its keeper and looks its mappings up
+// again; do that on a test machine only.
+#ifndef REALMLX5_SEND_MAP_CACHE
+#define REALMLX5_SEND_MAP_CACHE 0
+#endif
+
+OSDefineMetaClassAndStructors(RealMLX5CX5Native, IOService)
+
+    // Holds a function and does nothing with it, so that no other driver
+    // takes it. Two uses. On a host that makes virtual functions, one made
+    // with the plain owner name, which nothing has been given: Apple's
+    // DriverKit driver matches a Mellanox function, opens it and turns its
+    // bus mastering off. In a virtual machine, a function this driver could
+    // not start: macOS has a driver (AppleUIO) that matches any Ethernet
+    // device by class and starts on what is left, and it sets the command
+    // register with a one-byte write, which Apple's virtual machine does not
+    // answer: the machine ends there. The start result stays on the device's
+    // entry (RealMLX5NativeStartStage) either way.
+    class RealMLX5VfHolder : public IOService {
+OSDeclareDefaultStructors(RealMLX5VfHolder) public : bool start(IOService *provider) override {
+        return IOService::start(provider);
+    }
+};
+OSDefineMetaClassAndStructors(RealMLX5VfHolder, IOService)
+
+    // One object of this kext that is never released, made at the first start:
+    // macOS unloads a kext that has no objects left, and then the families
+    // only it was using. Seen in a virtual machine whose function was taken
+    // away for four minutes and given back (2026-12-31): this kext and then
+    // IORDMAFamily were stopped, both were started again when the function
+    // returned, and the machine panicked in the family's rcu_thread ("Mutex
+    // is unexpectedly not owned by thread"). A host does not get there while
+    // Apple's Thunderbolt RDMA driver keeps the family loaded; a virtual
+    // machine has no other user of it. A new build of this kext is loaded by
+    // a restart either way.
+    class RealMLX5Resident : public OSObject {
+    OSDeclareDefaultStructors(RealMLX5Resident)
+};
+OSDefineMetaClassAndStructors(RealMLX5Resident, OSObject) static RealMLX5Resident *resident;
+static void stay_resident() {
+    if (__atomic_load_n(&resident, __ATOMIC_ACQUIRE)) return;
+    auto *made = OSTypeAlloc(RealMLX5Resident);
+    if (!made) return;
+    RealMLX5Resident *none = nullptr;
+    if (!__atomic_compare_exchange_n(&resident, &none, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        made->release();
+}
+
+// A virtual function's MSI-X table, where the platform leaves it empty.
+// Seen on an Apple Silicon host: the vectors are granted and MSI-X is turned
+// on, but no entry is written (a virtual function's memory-space bit reads
+// zero, which is the likely reason), so nothing ever fires. The entries are
+// then written here from what the platform publishes: the vector numbers it
+// granted this device, and the doorbell address and the vector number the
+// controller's node gives ("msi-address", "msi-vector-offset"). An entry that
+// already says exactly that is left, any other is written; nothing is
+// written when any of that is missing, as in a guest, where the table is
+// the hypervisor's.
+// Returns how many entries it wrote.
+static unsigned vf_interrupt_table(IOPCIDevice *pci, cx5_native::Transport &transport) {
+    UInt8 msix = 0;
+    if (!pci || !pci->findPCICapability(0x11, &msix) || !msix) return 0;
+    const uint32_t place = pci->configRead32(msix + 4);
+    const unsigned entries = 1 + (pci->configRead16(msix + 2) & 0x7ff);
+    if (place & 7) return 0; // not in the memory this driver has mapped
+    uint64_t doorbell = 0;
+    uint32_t first = 0;
+    bool have_doorbell = false, have_first = false;
+    for (IORegistryEntry *above = pci->getParentEntry(gIOServicePlane); above && !(have_doorbell && have_first);
+         above = above->getParentEntry(gIOServicePlane)) {
+        auto *address = OSDynamicCast(OSData, above->getProperty("msi-address"));
+        auto *offset = OSDynamicCast(OSData, above->getProperty("msi-vector-offset"));
+        if (!have_doorbell && address && address->getLength() >= 8) {
+            memcpy(&doorbell, address->getBytesNoCopy(), 8);
+            have_doorbell = true;
+        }
+        if (!have_first && offset && offset->getLength() >= 4) {
+            memcpy(&first, offset->getBytesNoCopy(), 4);
+            have_first = true;
+        }
+    }
+    OSObject *held = pci->copyProperty("IOInterruptSpecifiers");
+    auto *vectors = OSDynamicCast(OSArray, held);
+    unsigned written = 0;
+    for (unsigned i = 0; have_doorbell && have_first && doorbell && vectors && i < vectors->getCount() && i < entries;
+         ++i) {
+        auto *one = OSDynamicCast(OSData, vectors->getObject(i));
+        uint32_t vector = 0;
+        if (!one || one->getLength() < 4) break;
+        memcpy(&vector, one->getBytesNoCopy(), 4);
+        const uint64_t at = (place & ~7u) + uint64_t(i) * 16;
+        // An entry that already says this is left; any other is written,
+        // empty or not. The card keeps the table through a restart of the
+        // Mac (it stays powered), so what is found can be an earlier
+        // boot's, for other vectors: seen with three, two of them slow or
+        // silent with tables that held another function's numbers.
+        if (vector < first) continue;
+        if (OSSwapInt32(transport.read32(at)) == uint32_t(doorbell) &&
+            OSSwapInt32(transport.read32(at + 4)) == uint32_t(doorbell >> 32) &&
+            OSSwapInt32(transport.read32(at + 8)) == vector - first && !(OSSwapInt32(transport.read32(at + 12)) & 1))
+            continue;
+        (void)transport.write32(at, OSSwapInt32(uint32_t(doorbell)));
+        (void)transport.write32(at + 4, OSSwapInt32(uint32_t(doorbell >> 32)));
+        (void)transport.write32(at + 8, OSSwapInt32(vector - first));
+        (void)transport.write32(at + 12, 0);
+        ++written;
+    }
+    OSSafeReleaseNULL(held);
+    return written;
+}
+
+// The card's interrupts are MSI-X. A virtual machine may give the function
+// MSI in its place (Apple's gives a passed-through device nothing else), with
+// the same numbering: message n is the card's vector n.
+static IOReturn messaged_interrupts(IOPCIDevice *pci, UInt32 least, UInt32 most) {
+    const IOReturn result = pci->configureInterrupts(kIOInterruptTypePCIMessagedX, least, most);
+    if (result == kIOReturnSuccess) return result;
+    return pci->configureInterrupts(kIOInterruptTypePCIMessaged, least, most);
+}
+
+static uint64_t uptime_nanoseconds();
 namespace {
 // The two ports of one card as their functions last described them, and the
 // provider of the first function, which issues every aggregate command.
@@ -75,6 +213,12 @@ struct RealMLX5CX5Native::State {
     cx5_native::Hca hca{};
     cx5_native::AppleProvider verbs{};
     cx5_native::RdmaNetwork network{};
+    cx5::SendMap send_map{};
+    // 64: eight streams at full rate kept 34 to 39 MB mapped on the
+    // ConnectX-5 (2026-12-28), about one send buffer a stream.
+    uint32_t send_map_megabytes = 64;
+    // The slowest MTU change since start, for RealMLX5MtuSlowestPhases.
+    uint64_t mtu_slowest_ms = 0;
     IOService *interface = nullptr;
     bool active = false;
     cx5_native::AppleProvider::GidStatus gid{};
@@ -102,6 +246,12 @@ struct RealMLX5CX5Native::State {
     bool system_admin_up = false, system_enabled = false;
     bool system_building = true;
     bool system_activation_failed = false;
+    uint32_t payload_reasserts = 0;
+    // What sample_path last published of the RDMA queue pairs, and its room.
+    realmlx5_qp_report *qp_report = nullptr;
+    uint32_t qp_report_count = 0;
+    realmlx5_holder_report *holder_report = nullptr;
+    uint32_t holder_report_count = 0;
     bool system_link_wait = false; // publisher only; never a failed command
     bool system_activation_cancelled = false;
     uint64_t system_last_intent = 0;
@@ -123,6 +273,47 @@ struct RealMLX5CX5Native::State {
     // passes an explicit count or the legacy zero sentinel, so old firmware
     // keeps its direct fallback for an untouched default pair.
     unsigned eth_rss_queues = 2, eth_tss_queues = 2, eth_rx_workers = 1;
+    // The performance profile's size: that many receive queues, send queues
+    // and receive workers. eth_profile_size is the one the running (or last)
+    // profile was started with; _next is what the next start takes, as asked
+    // through RealMLX5EthProfileQueues.
+    unsigned eth_profile_size = 8, eth_profile_size_next = 8;
+    uint32_t activation_step = 0;
+    // A setting that is taken when the queues are made has changed since
+    // they were: the next up takes the parked profile apart and builds it
+    // again instead of only reopening it.
+    bool profile_rebuild = false;
+    // How many times a receive worker polls its queues, and hands on what it
+    // took, each time it is woken. At 1 a worker takes one bounded poll and
+    // hands on one slice of it, and the waking thread does the rest between
+    // wakes. Written under control_, which the waking thread holds for as
+    // long as any worker runs.
+    unsigned rx_ticket_rounds = 1;
+    // Receive workers after the first as channels: each with a vector and an
+    // event queue of its own, polling and delivering with no wave. Asked for
+    // here, in force when the queue set was made with them (eth_queues.channels).
+    bool eth_channels = true;
+    // Channels hand their lists to the stack themselves where the stack
+    // works on the caller's thread, with no delivery thread in between.
+    bool rx_own_input = false;
+    uint64_t tx_refused_stopped = 0;
+    // A channel gives the stack a frame of at least this many bytes in the
+    // buffer it was received into, with no copy; 0: every frame is copied.
+    // On: soaked on the ConnectX-7 and run on the ConnectX-5 Ex behind an
+    // IOMMU (2026-12-28). A smaller frame would hold a whole 64 KiB buffer.
+    uint32_t rx_loan_min = 32768;
+    // The largest piece of a lent frame; must not exceed kern.ipc.njclbytes.
+    uint32_t rx_loan_piece = cx5_native::RxLoanPool::piece_bytes_default;
+    // Wake only the receive helpers whose queues have something waiting.
+    bool rx_wake_pending = false;
+    // With direct sending and channels, the sending thread only stages a
+    // frame and the channel that owns the send queue copies and posts it.
+    bool tx_handoff = false;
+    // Guards each channel's wake pointer against the teardown; made with the
+    // first channels and kept.
+    IOSimpleLock *handoff_lock = nullptr;
+    // Waves of receive polling, helpers woken and helpers left asleep.
+    uint64_t rx_waves = 0, rx_helper_wakes = 0, rx_helper_skips = 0;
     bool eth_rss_custom = false, eth_tss_custom = false;
     // Transmit scaling: two send queues chosen by a per-flow hash. Off is the
     // single-queue rollback.
@@ -170,6 +361,7 @@ struct RealMLX5CX5Native::State {
     // frame FIFO stayed non-empty. Nanoseconds, sampled once a second.
     uint64_t service_stamp = 0, service_gap_max = 0, tx_pending_stamp = 0, tx_pending_max = 0;
     unsigned service_skips = 0;
+    uint64_t service_passes = 0;
     uint64_t stat_stamp = 0;
     // Interrupt-path evidence: where packet service actually came from, and
     // how often the arm failed (a failing arm means the watchdog is doing the
@@ -190,7 +382,7 @@ struct RealMLX5CX5Native::State {
         LroCounts counts;
         uint8_t padding[128];
     };
-    PollLane poll_live[8]{};
+    PollLane poll_live[16]{};
     struct PollSample {
         uint32_t version, generation, ip_generation, layout, mtu, lanes, budget_cap, drain_passes;
         LroCounts lane[8];
@@ -203,7 +395,8 @@ struct RealMLX5CX5Native::State {
     // Storage lives as long as the queues, including failed start/rollback.
     void begin_poll_counts() {
         eth_queues.rx_poll_managed = eth_system_owned && system_controller && eth_rx_prepare_mode == 2;
-        const bool enabled = eth_queues.lro_software && eth_queues.rx_count == 8 && eth_queues.rx_workers == 8;
+        const bool enabled = eth_queues.lro_software && cx5_native::Hca::ethernet_profile_size(eth_queues.rx_count) &&
+                             eth_queues.rx_workers == eth_queues.rx_count;
         for (unsigned i = 0; i < eth_queues.rx_count; ++i) {
             auto &rx = eth_queues.rx[i];
             rx.lro_counters = nullptr;
@@ -221,6 +414,29 @@ struct RealMLX5CX5Native::State {
     // Software-LRO TX wake evidence: requested from output, workloop runs,
     // runs that posted/retired something, and runs that still lost the lock.
     uint64_t tx_kick_requested = 0, tx_kick_runs = 0, tx_kick_progress = 0, tx_kick_deferred = 0;
+    // Send workers. Send queue i belongs to worker i % tx_worker_count.
+    //
+    // Lock order: control_ -> TxWorker::lock. A worker holds its lock for
+    // one pass and takes neither control_ nor any provider lock that can be
+    // waited for long (see AppleProvider::prepare for what a send pass
+    // takes); a thread that holds control_ may therefore take a worker's
+    // lock to wait its pass out, and never the reverse. The workloop is the
+    // only thread that signals a worker's source, with control_ held and
+    // inside the packet gate. Teardown holds control_, or (an MTU change,
+    // the retirement of a faulted engine) runs after that gate is fenced
+    // and drained, so a source is never signalled while it is being freed.
+    // tx_worker_wanted is what the registry asked for; the count is what
+    // the running engine has.
+    static constexpr unsigned tx_workers_max = 8;
+    struct TxWorker {
+        IOLock *lock = nullptr;
+        IOWorkLoop *loop = nullptr;
+        IOInterruptEventSource *source = nullptr;
+        bool pending = false;
+        uint64_t signals = 0, runs = 0, progress = 0, completed = 0, posted = 0, deferred = 0;
+    } tx_worker[tx_workers_max];
+    unsigned tx_worker_count = 0, tx_worker_wanted = 0;
+    bool tx_worker_stop = true;
     // Firmware sampler results. The thread writes them under control_; the
     // workloop applies and publishes them, so no BSD or core call runs there.
     // Sampling evidence: skipped rounds and the longest sampler round.
@@ -301,6 +517,9 @@ struct RealMLX5CX5Native::State {
     cx5::WireCredit wire_credit;
     cx5::WireTotals wire_credited{};
     uint64_t wire_credit_rounds = 0;
+    // credit_wire's word to sample_path: it credited since the last
+    // publication; the device refused its counters.
+    bool wire_credit_fresh = false, wire_credit_failed = false;
     // Worker lifecycle/ticket engine. Index 0 is the parent workloop.
     struct RxWorkerState {
         IOWorkLoop *loop = nullptr;
@@ -308,6 +527,27 @@ struct RealMLX5CX5Native::State {
         IOLock *lock = nullptr;
         bool ticket = false;
         uint64_t tid = 0, cqes = 0, helper_cqes = 0, takeover_cqes = 0;
+        // As a channel: its vector's source, and what it has done. Written
+        // only by its own thread.
+        IOInterruptEventSource *irq = nullptr;
+        uint64_t irqs = 0, passes = 0, frames = 0, dropped = 0, lists = 0, kicks = 0;
+        // Why frames were dropped: nothing may go to the stack, no packet
+        // buffer, or the frame itself; and send completions taken here.
+        uint64_t dropped_closed = 0, dropped_memory = 0, tx_completed = 0;
+        // Frames given to the stack in their buffer, and times no spare
+        // buffer was to be had so the frame was copied.
+        // loan_failed: a spare was there but the packet could not be made.
+        uint64_t loaned = 0, loan_misses = 0, loan_failed = 0;
+        uint64_t own_lists = 0; // lists this channel gave the stack itself
+        // Backstop wakes that found completions with no event of the
+        // channel's own behind them: interrupts that were lost.
+        uint64_t rescued = 0;
+        bool kicked = false;
+        // The channel's interrupt source while a sender may wake it (under
+        // handoff_lock), whether a wake is already on its way, and wakes.
+        IOInterruptEventSource *wake = nullptr;
+        bool tx_wake = false;
+        uint64_t tx_handoffs = 0;
         // Written only by this worker during its ticket, folded by the parent
         // after the existing lock-join so no shared counter races.
         struct RxPrepareTiming {
@@ -424,6 +664,13 @@ bool RealMLX5CX5Native::drain_scope() {
 // An IOService retain protects the owner, not the owner's separate State.
 // Each owner therefore has a one-shot start latch and a separate busy bit
 // that prevents cleanup from releasing the transport while the pair exists.
+//
+// Two paths. When another function of the card is this driver's, both are
+// pinned and their evidence is paired, as it always was. When the selected
+// function is the only one this driver holds (a one-port card, or a function
+// given to a virtual machine while the rest stays elsewhere), it is pinned
+// and examined alone; managed_scope_single.hpp names what is then not
+// required and why. members_[0] is the selected function on that path.
 class RealMLX5CX5Native::MtuPair {
     using Identity = cx5_native::managed_scope::PciFunctionIdentity;
     using Epoch = cx5_native::managed_scope::AttachmentEpoch;
@@ -445,29 +692,78 @@ class RealMLX5CX5Native::MtuPair {
         bool pinned = false;
     };
     Member members_[2]{};
+    unsigned count_ = 2;
+    bool single_ = false;
+    // The selected function is a virtual function: it changes alone, and
+    // what a physical function must show of its port (lane map, host
+    // inventory, aggregation, its PCI capability list) is not asked of it.
+    // A virtual function's firmware offers almost none of those registers
+    // (seen: its register masks read empty), and none of it is the
+    // function's: its frame size is its own port's in the card's switch,
+    // which is all its change writes.
+    bool virtual_ = false;
+    unsigned attempt_ = 0;
     IOService *bridge_ = nullptr, *upstream_ = nullptr;
     RealMLX5CX5Native *selected_ = nullptr;
     cx5_native::RealMLX5EthernetInterface *port_ = nullptr;
     bool live_ = false;
     bool qualified_ = false;
     Transcript scratch_{};
+    // Why the last attempt stopped, for RealMLX5MtuScope. Never a decision.
+    mutable const char *why_ = nullptr;
 
-    static bool pin(Member &m) {
+    bool no(const char *why) const {
+        why_ = why;
+        return false;
+    }
+    // A refusal after acquisition, where nothing retries: published at once.
+    bool refuse(const char *why) const {
+        selected_->setProperty("RealMLX5MtuScope", why);
+        return false;
+    }
+    struct Members {
+        Member *first, *last;
+        Member *begin() const { return first; }
+        Member *end() const { return last; }
+    };
+    Members members() { return {members_, members_ + count_}; }
+    struct ConstMembers {
+        const Member *first, *last;
+        const Member *begin() const { return first; }
+        const Member *end() const { return last; }
+    };
+    ConstMembers members() const { return {members_, members_ + count_}; }
+    cx5_native::managed_scope::BoardEvidence board() const {
+        return single_ ? cx5_native::managed_scope::single_candidate()
+                       : cx5_native::managed_scope::dedicated_candidate();
+    }
+
+    // Null when the function is pinned, else what stood in the way.
+    static const char *pin(Member &m) {
         uint32_t idle = scope_ready;
         if (!__atomic_compare_exchange_n(&m.owner->scope_state_, &idle, scope_ready | scope_busy, false,
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return false;
+            return "owner-busy";
         m.pinned = true;
-        if (!m.owner->state_ || m.owner->scope_round_ == UINT64_MAX) return false;
+        if (!m.owner->state_ || m.owner->scope_round_ == UINT64_MAX) return "owner-busy";
         // Rendezvous with a registry operation that entered before the CAS.
         // Never carry control_ into the other function.
+        // The data path takes this lock for each of its passes, so under
+        // load one try seldom finds it free, and a change retried every
+        // 10 ms was refused for seconds (seen 2026-12-28, up to 170 tries).
+        // It is still never waited for, which could not deadlock either
+        // way; it is tried for up to 10 ms, in the gaps between passes.
         auto *lock = m.owner->control_;
-        if (!lock || !IOLockTryLock(lock)) return false;
+        if (!lock) return "owner-busy";
+        bool locked = false;
+        for (unsigned tries = 0; tries < 200 && !(locked = IOLockTryLock(lock)); ++tries)
+            IODelay(50);
+        if (!locked) return "owner-control-busy";
         const bool usable = !m.owner->tearing_down_ && !m.owner->stopping_;
         IOLockUnlock(lock);
-        if (!usable) return false;
+        if (!usable) return "owner-busy";
         m.round = ++m.owner->scope_round_;
-        return true;
+        return nullptr;
     }
     void release() {
         live_ = false;
@@ -481,6 +777,43 @@ class RealMLX5CX5Native::MtuPair {
         if (upstream_) upstream_->release();
         if (bridge_) bridge_->release();
         bridge_ = upstream_ = nullptr;
+        count_ = 2;
+        single_ = false;
+    }
+    // Which functions of the selected function's device are under the bridge
+    // and who holds each. Reads the registry only.
+    bool survey(IOPCIDevice *own, cx5_native::managed_scope::Siblings &found) const {
+        using namespace cx5_native::managed_scope;
+        auto *it = bridge_->getChildIterator(gIOServicePlane);
+        if (!it) return false;
+        SiblingScan scan(own->getBusNumber(), own->getDeviceNumber(), own->getFunctionNumber());
+        while (auto *entry = it->getNextObject()) {
+            BusEntry e{};
+            if (auto *pci = OSDynamicCast(IOPCIDevice, entry)) {
+                e.pci_function = true;
+                e.bus = pci->getBusNumber();
+                e.device = pci->getDeviceNumber();
+                e.function = pci->getFunctionNumber();
+                auto *child = pci->copyChildEntry(gIOServicePlane);
+                e.client = !child ? FunctionClient::none
+                                  : (OSDynamicCast(RealMLX5CX5Native, child) ? FunctionClient::this_driver
+                                                                             : FunctionClient::other);
+                if (child) child->release();
+            }
+            scan.add(e);
+        }
+        const bool ok = it->isValid() && scan.valid();
+        it->release();
+        found = scan.result();
+        return ok;
+    }
+    // The selected function's own attachment, as siblings() requires it of
+    // each of two.
+    bool attached(const Member &m) const {
+        return m.pci && m.owner && !m.pci->isInactive() && m.pci->isParent(bridge_, gIOServicePlane, true) &&
+               m.pci->isChild(m.owner, gIOServicePlane, true) && m.owner->isParent(m.pci, gIOServicePlane, true) &&
+               !m.owner->isInactive() && m.pci->isOpen(m.owner) && m.pci->getBusNumber() == m.location.bus &&
+               m.pci->getDeviceNumber() == m.location.device && m.pci->getFunctionNumber() == m.location.function;
     }
     bool siblings(bool discover) {
         auto *it = bridge_->getChildIterator(gIOServicePlane);
@@ -489,6 +822,12 @@ class RealMLX5CX5Native::MtuPair {
         bool ok = true;
         while (auto *entry = it->getNextObject()) {
             auto *pci = OSDynamicCast(IOPCIDevice, entry);
+            // A virtual function this driver made stands beside the two
+            // ports under the same bridge. It is not one of the pair and its
+            // frame size is its own: it is passed over, where it used to
+            // fail the pair and with it every change of a port's MTU while
+            // virtual functions existed.
+            if (pci && pci->getProperty("RealMLX5VfIndex")) continue;
             const unsigned fn = pci ? pci->getFunctionNumber() : 2;
             if (fn >= 2 || (mask & (1u << fn)) || pci->isInactive() || !pci->isParent(bridge_, gIOServicePlane, true)) {
                 ok = false;
@@ -511,7 +850,7 @@ class RealMLX5CX5Native::MtuPair {
                               pci->getDeviceNumber(),
                               uint8_t(fn),
                               0x15b3,
-                              pci->configRead16(2)};
+                              uint16_t(cx5_native::Transport::identity(pci) >> 16)};
                 // An in-memory session is bound to this common upstream
                 // service and each driver's boot-local registry identity.
                 m.epoch = {m.location.parent_upstream_id, m.owner->getRegistryEntryID()};
@@ -528,16 +867,23 @@ class RealMLX5CX5Native::MtuPair {
         it->release();
         return ok;
     }
-    static bool endpoint(IOPCIDevice *pci) {
+    bool endpoint(IOPCIDevice *pci) const {
         // Any card of the list, whoever's board it is on, as an Ethernet
         // controller (a card set to InfiniBand has another class).
-        if (!cx5::pci_identity_supported(pci->configRead32(0)) || (pci->configRead32(8) >> 8) != 0x020000u ||
-            (pci->configRead8(0x0e) & 0x7f) != 0)
-            return false;
+        if (!cx5::pci_identity_supported(cx5_native::Transport::identity(pci)) ||
+            (pci->configRead32(8) >> 8) != 0x020000u || (pci->configRead8(0x0e) & 0x7f) != 0)
+            return no("pci-identity-refused");
         UInt8 offset = 0;
         const UInt32 pcie = pci->findPCICapability(0x10, &offset);
-        // PCIe v2 endpoint, of whatever width the card has.
-        return (pcie & 0x00ff00ffu) == 0x00020010u && offset >= 0x40 && offset <= 0xf0 && !(offset & 3);
+        // PCIe v2 endpoint, of whatever width the card has. A hypervisor
+        // that puts a passed-through function on its root bus presents the
+        // same endpoint as one integrated in the root complex (type 9),
+        // which only a function held alone can be.
+        const UInt32 kind = pcie & 0x00ff00ffu;
+        if ((kind == 0x00020010u || (single_ && kind == 0x00920010u)) && offset >= 0x40 && offset <= 0xf0 &&
+            !(offset & 3))
+            return true;
+        return no("pcie-capability-refused");
     }
     bool binding(const Member &m, const uint8_t selected_mac[6]) const {
         using namespace cx5_native::managed_scope;
@@ -546,39 +892,42 @@ class RealMLX5CX5Native::MtuPair {
         // change; the other is a live, unchanged witness.
         if (!m.pinned || !m.round || m.round != driver->scope_round_ ||
             __atomic_load_n(&driver->scope_state_, __ATOMIC_ACQUIRE) != (scope_ready | scope_busy) ||
-            !valid_epoch(m.epoch) || !valid_location(m.location) ||
+            !valid_epoch(m.epoch) || !valid_location(m.location, board()) ||
             driver->getRegistryEntryID() != m.epoch.attachment_epoch || driver->stopping_ || driver->isInactive() ||
             m.pci->isInactive() || !driver->state_)
-            return false;
+            return no("function-identity-stale");
         auto &s = *driver->state_;
         if (!s.hca.transport.ready() || !s.hca.transport.initialized || !s.verbs.device() || !s.eth_system_owned ||
             !valid_mac(s.hca.permanent_mac) ||
             bytes_equal(selected_mac, s.hca.permanent_mac, 6) != (driver == selected_))
-            return false;
+            return no("function-not-ready");
         return endpoint(m.pci);
     }
     bool topology() {
         if (!bridge_ || !upstream_ || bridge_->isInactive() || upstream_->isInactive() ||
-            !bridge_->isParent(upstream_, gIOServicePlane, true) || !siblings(false))
-            return false;
-        if (selected_ != members_[0].owner && selected_ != members_[1].owner) return false;
+            !bridge_->isParent(upstream_, gIOServicePlane, true))
+            return no("bridge-changed");
+        if (single_ ? !attached(members_[0]) : !siblings(false))
+            return no(single_ ? "function-attachment-changed" : "sibling-not-ready");
+        if (selected_ != members_[0].owner && (single_ || selected_ != members_[1].owner))
+            return no("function-identity-stale");
         // The card's own addresses tell the two functions apart; the ones in
         // use are the same on both while the ports are members of one bond.
         const auto *mac = selected_->state_->hca.permanent_mac;
-        for (unsigned i = 0; i < 2; ++i) {
-            const auto &m = members_[i];
-            if (!binding(m, mac) || m.location.parent_id != bridge_->getRegistryEntryID() ||
+        for (const auto &m : members()) {
+            if (!binding(m, mac)) return false;
+            if (m.location.parent_id != bridge_->getRegistryEntryID() ||
                 m.location.parent_upstream_id != upstream_->getRegistryEntryID())
-                return false;
+                return no("bridge-changed");
         }
         // Both busy bits stay pinned until destruction. The close bits only
         // advance. Recheck after BOTH slow endpoint reads: a close of PF0
         // while PF1 was sampled cannot produce positive evidence.
-        return ownersCurrent();
+        return ownersCurrent() || no("owner-lost");
     }
     bool ownersCurrent() const {
         if (bridge_->isInactive() || upstream_->isInactive()) return false;
-        for (const auto &m : members_)
+        for (const auto &m : members())
             if (!m.pinned || m.owner->isInactive() || m.pci->isInactive() || m.owner->scope_round_ != m.round ||
                 __atomic_load_n(&m.owner->scope_state_, __ATOMIC_ACQUIRE) != (scope_ready | scope_busy))
                 return false;
@@ -591,23 +940,73 @@ class RealMLX5CX5Native::MtuPair {
         if (object && !parent) object->release();
         return parent;
     }
+    // The selected function alone. Everything siblings(true) records and
+    // requires of a member, for the one member there is.
+    bool discoverSingle(IOPCIDevice *pci) {
+        using namespace cx5_native::managed_scope;
+        // Whatever is above the bridge names the session; a virtual machine
+        // may have the card on its root bus, with no PCI device above.
+        upstream_ = parentOf(bridge_);
+        if (!upstream_) return no("no-bridge-parent");
+        single_ = true;
+        count_ = 1;
+        auto &m = members_[0];
+        selected_->retain();
+        m.owner = selected_;
+        pci->retain();
+        m.pci = pci;
+        m.location = {bridge_->getRegistryEntryID(),
+                      upstream_->getRegistryEntryID(),
+                      pci->getBusNumber(),
+                      pci->getDeviceNumber(),
+                      pci->getFunctionNumber(),
+                      0x15b3,
+                      uint16_t(cx5_native::Transport::identity(pci) >> 16)};
+        m.epoch = {m.location.parent_upstream_id, m.owner->getRegistryEntryID()};
+        if (!attached(m)) return no("function-attachment-changed");
+        if (const char *busy = pin(m)) return no(busy);
+        return topology();
+    }
     bool discover() {
+        using namespace cx5_native::managed_scope;
         auto *parent = selected_->copyParentEntry(gIOServicePlane);
         auto *pci = OSDynamicCast(IOPCIDevice, parent);
         if (pci) bridge_ = parentOf(pci);
+        // By what the registry shows now: a second function of this device
+        // held by this driver means the pair, with all it requires.
+        auto path = ScopePath::pair;
+        bool surveyed = false, alone = false;
+        if (bridge_ && bridge_->metaCast("IOPCIBridge")) {
+            Siblings found = Siblings::ours;
+            surveyed = survey(pci, found);
+            if (surveyed) path = choose_scope_path(found, attempt_);
+            // A virtual function changes alone, whatever shares its device
+            // number: its frame size is its own port's in the card's
+            // switch, and the functions beside it are other owners'.
+            if (surveyed && pci && cx5::pci_device_virtual(uint16_t(cx5_native::Transport::identity(pci) >> 16))) {
+                path = ScopePath::single_function;
+                virtual_ = true;
+            }
+            if (surveyed && path == ScopePath::single_function) alone = discoverSingle(pci);
+        }
         if (parent) parent->release();
-        if (!bridge_ || !bridge_->metaCast("IOPCIBridge")) return false;
+        if (!bridge_ || !bridge_->metaCast("IOPCIBridge")) return no("no-pci-bridge");
+        if (!surveyed) return no("bus-survey-failed");
+        if (path == ScopePath::single_function) return alone;
+        if (path == ScopePath::wait) return no("sibling-not-ours-yet");
         upstream_ = parentOf(bridge_);
-        if (!OSDynamicCast(IOPCIDevice, upstream_) || !siblings(true)) return false;
+        if (!OSDynamicCast(IOPCIDevice, upstream_) || !siblings(true)) return no("sibling-not-ready");
         const auto &a = members_[0];
         const auto &b = members_[1];
         if (a.owner == b.owner || a.pci == b.pci || (selected_ != a.owner && selected_ != b.owner) ||
             a.location.bus != b.location.bus || a.location.device != b.location.device ||
             a.epoch.attachment_epoch == b.epoch.attachment_epoch)
-            return false;
+            return no("sibling-not-ready");
         // Acquisition never sleeps waiting for an owner and never holds a
         // command lock while entering the sibling driver.
-        return pin(members_[0]) && pin(members_[1]) && topology();
+        if (const char *busy = pin(members_[0])) return no(busy);
+        if (const char *busy = pin(members_[1])) return no(busy);
+        return topology();
     }
 
 public:
@@ -625,24 +1024,45 @@ public:
         // pin is a compare-and-swap that never waits, so two callers cannot
         // deadlock: the loser releases everything and retries here.
         const unsigned tries = 2000;
+        why_ = "interface-closing";
         for (unsigned n = 0; n < tries && selected.state_->mtu_gate.active(); ++n) {
-            if (port_->mtuFenced() || selected.stopping_ || selected.isInactive()) break;
-            if (discover()) {
+            if (port_->mtuFenced() || selected.stopping_ || selected.isInactive()) {
+                why_ = "interface-closing";
+                break;
+            }
+            attempt_ = n;
+            // For the record of a slow change: the tries, the longest of
+            // them and what the last failed one was refused for.
+            uint64_t before = 0, after = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &before);
+            const bool found = discover();
+            absolutetime_to_nanoseconds(mach_absolute_time(), &after);
+            const uint32_t took = uint32_t((after - before) / 1000000);
+            if (took > acquire_longest_ms) acquire_longest_ms = took;
+            acquire_tries = n + 1;
+            if (found) {
                 live_ = true;
                 return true;
             }
+            acquire_refusal = why_;
             release();
             IOSleep(10);
         }
+        // Say what stood in the way at the last attempt.
+        selected.setProperty("RealMLX5MtuScope", why_);
         return false;
     }
+    uint32_t acquire_tries = 0, acquire_longest_ms = 0;
+    const char *acquire_refusal = nullptr;
+    // The selected function was examined alone (no sibling of this driver's).
+    bool single() const { return single_; }
     // All non-atomic fields read here are either immutable under the owner
     // pins or private to this single synchronous caller.
     bool pinned() const {
         if (!live_ || port_->mtuFenced() || selected_->state_->system_controller->callbacksClosed() ||
             !selected_->state_->mtu_gate.active())
             return false;
-        for (const auto &m : members_)
+        for (const auto &m : members())
             if (!m.pinned || m.owner->scope_round_ != m.round ||
                 __atomic_load_n(&m.owner->scope_state_, __ATOMIC_ACQUIRE) != (scope_ready | scope_busy) ||
                 m.owner->state_->hca.transport.quarantined || !m.owner->state_->hca.transport.initialized)
@@ -663,6 +1083,13 @@ private:
     // not qualified for an MTU change (the reason goes to the registry).
     bool pciStable(Member &m) {
         using namespace cx5_native::managed_scope;
+        if (virtual_) {
+            // It has no virtual functions of its own to be shared with.
+            m.sharing = {};
+            m.sharing.complete = true;
+            m.sharing.capability_count = 1;
+            return true;
+        }
         auto read = [&](uint16_t offset, uint32_t &word) {
             if (offset < 0x100 || offset > 0xffc || (offset & 3) || m.pci->isInactive()) return false;
             word = m.pci->extendedConfigRead32(offset);
@@ -671,7 +1098,10 @@ private:
             return word != UINT32_MAX && (offset != 0x100 || (word & 0xffffu) == 1u);
         };
         Sharing evidence{};
-        const auto error = walk_pci_once(read, 4096, evidence, scratch_);
+        // Virtual functions this driver made on the function are its own
+        // and no reason to refuse: enabled in any other number, they are.
+        const uint16_t own = m.owner && m.owner->state_ ? uint16_t(m.owner->state_->hca.transport.vf_made_) : 0;
+        const auto error = walk_pci_once(read, 4096, evidence, scratch_, own);
         if (error != ScopeError::none || !scratch_.count || !evidence.capability_count || !pci_sharing_safe(evidence)) {
             selected_->setProperty("RealMLX5MtuScopePF", m.location.function, 32);
             selected_->setProperty("RealMLX5MtuScopeError", uint32_t(error), 32);
@@ -681,16 +1111,18 @@ private:
             selected_->setProperty("RealMLX5MtuScope", "pci-refused");
             return false;
         }
-        if (!m.pci_history.count) {
+        // The first walk, or the first since virtual functions were made or
+        // removed (which changes the capability's own words), is the record.
+        if (!m.pci_history.count || m.sharing.own_vfs != evidence.own_vfs) {
             m.pci_history = scratch_;
             m.sharing = evidence;
             return true;
         }
-        if (!same_sharing(evidence, m.sharing) || scratch_.count != m.pci_history.count) return false;
+        if (!same_sharing(evidence, m.sharing) || scratch_.count != m.pci_history.count) return refuse("pci-changed");
         for (unsigned i = 0; i < scratch_.count; ++i)
             if (scratch_.records[i].offset != m.pci_history.records[i].offset ||
                 scratch_.records[i].value != m.pci_history.records[i].value)
-                return false;
+                return refuse("pci-changed");
         return true;
     }
     void describe(const Member &m) {
@@ -721,19 +1153,21 @@ private:
     }
     bool sample(uint16_t selected_frame) {
         using namespace cx5_native::managed_scope;
-        if (!pinned() || !topology()) return false;
-        for (auto &m : members_) {
-            if (m.owner->scope_round_ == UINT64_MAX) return false;
+        if (!pinned()) return refuse("owner-lost");
+        why_ = nullptr;
+        if (!topology()) return refuse(why_ ? why_ : "owner-lost");
+        for (auto &m : members()) {
+            if (m.owner->scope_round_ == UINT64_MAX) return refuse("owner-lost");
             m.round = ++m.owner->scope_round_;
             m.observation = {};
             if (!pciStable(m) || !pciStable(m)) return false;
         }
-        const BoardEvidence board = dedicated_candidate();
+        const BoardEvidence board = this->board();
         const Guard lifetime{this, [](const void *p) { return static_cast<const MtuPair *>(p)->pinned(); }};
         const bool initial = !members_[0].previous.complete;
         const Member *failed = nullptr;
-        for (auto &m : members_) {
-            if (!ownersCurrent() || !pinned()) return false;
+        for (auto &m : members()) {
+            if (!ownersCurrent() || !pinned()) return refuse("owner-lost");
             State &own = *m.owner->state_;
             auto &diagnostic = m.diagnostic;
             diagnostic = {};
@@ -753,6 +1187,10 @@ private:
             const uint16_t expected = m.owner == selected_ ? selected_frame : own.hca.vport_frame_mtu;
             if (!own.verbs.capture_scope(own.hca, in, m.observation, lifetime)) {
                 if (diagnostic.error == ScopeError::none) diagnostic.error = ScopeError::pair_incomplete;
+            } else if (virtual_) {
+                // Only its own port's frame size is evidence; checked below.
+                if ((expected && m.observation.observation.vport.mtu != expected))
+                    diagnostic.error = ScopeError::vport_mtu_mismatch;
             } else if (!corroborated(in, m.observation, own.hca.permanent_mac)) {
                 diagnostic.error =
                     m.observation.ppcr.asymmetry_enable ? ScopeError::ppcr_invalid : ScopeError::pair_incomplete;
@@ -770,7 +1208,7 @@ private:
         // No provider lock is held here. The report cannot qualify either
         // function. A failed first inspection can never reach reservation.
         if (initial)
-            for (const auto &m : members_)
+            for (const auto &m : members())
                 describe(m);
         if (failed) {
             const auto &diagnostic = failed->diagnostic;
@@ -783,8 +1221,26 @@ private:
             selected_->setProperty("RealMLX5MtuScope", "query-refused");
             return false;
         }
-        for (auto &m : members_)
+        for (auto &m : members())
             if (!pciStable(m)) return false;
+        if (single_) {
+            // What the pair adds needs a second function; each item not
+            // required here is named in managed_scope_single.hpp.
+            const auto &m = members_[0];
+            auto error =
+                virtual_ ? ScopeError::none : single_scope_observation(m.observation.observation, m.epoch, board);
+            if (!virtual_ && error == ScopeError::none && !single_host(m.observation))
+                error = ScopeError::host_unverified;
+            if (error != ScopeError::none) {
+                selected_->setProperty("RealMLX5MtuScopeError", uint32_t(error), 32);
+                return refuse("single-refused");
+            }
+            why_ = nullptr;
+            if (!topology()) return refuse(why_ ? why_ : "owner-lost");
+            if (!pinned()) return refuse("owner-lost");
+            members_[0].previous = members_[0].observation;
+            return true;
+        }
         const auto &a = members_[0], &b = members_[1];
         PairedScopeEvidence pair{};
         const auto error = pair_scope_observations(a.observation.observation, a.epoch, b.observation.observation,
@@ -797,8 +1253,10 @@ private:
             selected_->setProperty("RealMLX5MtuScope", "pair-refused");
             return false;
         }
-        if (!topology() || !pinned()) return false;
-        for (auto &m : members_)
+        why_ = nullptr;
+        if (!topology()) return refuse(why_ ? why_ : "owner-lost");
+        if (!pinned()) return refuse("owner-lost");
+        for (auto &m : members())
             m.previous = m.observation;
         return true;
     }
@@ -812,7 +1270,7 @@ public:
             return false;
         }
         qualified_ = true;
-        return current();
+        return current() || refuse("owner-lost");
     }
 };
 
@@ -982,14 +1440,15 @@ class RealMLX5CX5Native::MtuEngine {
     bool exact_ip(uint16_t mtu) const {
         const auto &q = s.eth_queues;
         if (!d.profile_exact(s) || !s.eth_probed || !s.verbs.ethernet_admitted() || !q.owned || !q.live ||
-            q.mode != Mode::ip || !q.rx_live || !q.ip_used || q.ip_mtu != mtu || !q.rss || !q.tss || q.rx_count != 8 ||
-            q.tx_count != 8 || q.rx_workers != 8 || s.rx_worker_count != 8 || !s.rx_prepare_quota || !q.lro ||
-            !q.lro_general || !q.lro_software || q.lro_experimental || !q.lro_flow.empty() || !q.eq_live[0] ||
+            q.mode != Mode::ip || !q.rx_live || !q.ip_used || q.ip_mtu != mtu || !q.rss || !q.tss ||
+            q.rx_count != s.eth_profile_size || q.tx_count != s.eth_profile_size ||
+            q.rx_workers != s.eth_profile_size || s.rx_worker_count != s.eth_profile_size || !s.rx_prepare_quota ||
+            !q.lro || !q.lro_general || !q.lro_software || q.lro_experimental || !q.lro_flow.empty() || !q.eq_live[0] ||
             !q.eq_live[1] || !d.interrupt_ || !d.interrupt2_ || !d.tx_kick_ || !d.arm_ready(s) ||
             !s.hca.ethernet_uar_partitioned() || !s.eth_steering.owned || !s.eth_steering.live ||
             !s.network.multicast_reconciled() || !s.network.lro_advertised() || !s.capabilities.lroOwned())
             return false;
-        for (unsigned i = 0; i < 8; ++i)
+        for (unsigned i = 0; i < s.eth_profile_size; ++i)
             if (!q.tx_present(i) || !q.tx_at(i).live || !q.tx_at(i).sq.live || !q.rx[i].rq.live || q.rx[i].state != 1)
                 return false;
         return !q.rx_faulted() && !q.tx_faulted();
@@ -1009,24 +1468,42 @@ public:
         }
         return false;
     }
+    // How long the two waits of a drain took, for the record of a change.
+    uint32_t fence_ms = 0, flush_ms = 0;
+    static uint64_t now_ms() {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return ns / 1000000;
+    }
     bool drain(uint16_t old) {
-        if (!fencePackets() || !s.mtu_gate.active() || s.eth_ip_gen > UINT32_MAX - 2 ||
+        const uint64_t began = now_ms();
+        const bool fence_ok = fencePackets();
+        fence_ms = uint32_t(now_ms() - began);
+        if (!fence_ok || !s.mtu_gate.active() || s.eth_ip_gen > UINT32_MAX - 2 ||
             s.capabilities.generation() > UINT64_MAX - 3 || s.capabilities.revision() > UINT64_MAX - 8 ||
             s.system_activation_busy || s.lro_withdraw_failed || s.network.lro_raw_faulted() ||
             s.capabilities.faulted())
             return false;
         if (s.eth_stage == Stage::off) return d.profile_pristine(s) && retired() && d.profile_cold_path(s);
         if (s.eth_stage != Stage::ip || s.eth_profile != Profile::active || !exact_ip(old) || !d.interrupt_mode_ ||
-            !s.network.managedActiveMask(0, 0, old) || !flush_tx())
+            !s.network.managedActiveMask(0, 0, old))
             return false;
+        const uint64_t flushing = now_ms();
+        const bool flushed = flush_tx();
+        flush_ms = uint32_t(now_ms() - flushing);
+        if (!flushed) return false;
         was_running = (intent & 3) == 3 && controller.adminState() == intent && !controller.downPending() &&
                       s.system_enabled && s.system_admin_up && s.network.data_path() && s.network.attached_admin_up();
         return true;
     }
     void cancel() {
         // The publisher also uses this after a fenced activation.
-        if (fenced && !s.mtu_gate.closed() && !__atomic_load_n(&s.system_raw_stop, __ATOMIC_ACQUIRE))
+        if (fenced && !s.mtu_gate.closed() && !__atomic_load_n(&s.system_raw_stop, __ATOMIC_ACQUIRE)) {
             controller.packets.reopen();
+            controller.releaseHeld(true);
+        } else if (fenced) {
+            controller.releaseHeld(false);
+        }
         fenced = false;
     }
     bool running() const { return was_running; }
@@ -1065,9 +1542,8 @@ public:
             if (s.mtu_gate.active()) d.setProperty("RealMLX5PortActive", false);
         }
         d.ensure_tx_kick(false);
-        d.interrupt_mode_ = false;
-        if (d.interrupt_) d.interrupt_->disable();
-        if (d.interrupt2_) d.interrupt2_->disable();
+        d.ethernet_interrupts_off();
+        d.teardown_tx_worker_loops();
         d.teardown_rx_worker_loops();
         d.discard_pending_frame(s);
         auto &q = s.eth_queues;
@@ -1104,44 +1580,57 @@ public:
         return retired() && generation && generation != UINT64_MAX && s.network.managedRenew(generation + 1);
     }
     bool build(uint16_t bytes, bool running, const Caps::MtuTicket *prepared) {
-        if (!retired() || s.hca.transport.quarantined || !s.mtu_gate.active()) return false;
+        // Where a build stopped, as retire records: 0 when it finished.
+        auto step = [&](unsigned at) {
+            d.setProperty("RealMLX5BuildStep", at, 32);
+            d.setProperty("RealMLX5BuildRefusedCommand", s.hca.last_refused, 32);
+            d.setProperty("RealMLX5BuildRefusedSyndrome", s.hca.last_refused_syndrome, 32);
+            d.setProperty("RealMLX5BuildLastOpcode", s.hca.transport.last.opcode, 32);
+            d.setProperty("RealMLX5BuildLastStatus", s.hca.transport.last.firmware_status, 32);
+            return false;
+        };
+        if (!retired() || s.hca.transport.quarantined || !s.mtu_gate.active()) return step(1);
         auto &q = s.eth_queues;
         if (running) {
             if (!wants_ip() || !d.profile_exact(s) || !d.interrupt_ || !d.interrupt2_ || !d.tx_kick_ ||
                 !s.hca.ethernet_uar_partitioned())
-                return false;
+                return step(2);
             Hca::EthernetCaps caps{};
             cx5_command_result result{};
             if (!s.verbs.probe_ethernet(caps, result) || !caps.nic_flow_table || caps.log_max_rqt_size < 3)
-                return false;
+                return step(3);
             s.eth_caps = caps;
             s.eth_probed = true;
             s.verbs.ethernet_set_vectors(0, 1);
             if (!s.verbs.ethernet_create(q, s.eth_rss, s.eth_tss, s.eth_lro, s.eth_lro_flow,
                                          s.network.lro_delivery_available(), s.eth_lro_general, s.eth_lro_software,
                                          s.eth_rss_queues, s.eth_tss_queues, s.eth_rx_workers))
-                return false;
+                return step(4);
         }
         // A prepared target always uses the old actual BSD MTU until commit.
         // Only an old-engine restoration uses the ordinary grant operation.
         if (prepared) {
-            if (s.capabilities.capturePreparedMtu(*prepared) != Caps::MtuCaptureResult::captured) return false;
+            if (s.capabilities.capturePreparedMtu(*prepared) != Caps::MtuCaptureResult::captured) return step(5);
         } else if (running && !s.network.set_lro(true))
-            return false;
+            return step(6);
         if (!running) return retired() && !s.network.lro_advertised();
-        if (!wants_ip() || !s.network.lro_advertised() || !s.capabilities.lroOwned()) return false;
+        if (!wants_ip() || !s.network.lro_advertised() || !s.capabilities.lroOwned()) return step(7);
         // drain() reserved space for a target and, if needed, one restoration.
         s.eth_ip_gen += 1;
         s.begin_poll_counts();
-        if (!s.verbs.ethernet_ip_start(q, bytes) || !d.setup_rx_worker_loops(s.eth_rx_workers)) return false;
+        if (!s.verbs.ethernet_ip_start(q, bytes)) return step(8);
+        if (!d.setup_rx_worker_loops(s.eth_rx_workers)) return step(9);
+        d.setup_tx_worker_loops();
         s.rx_generation_stopped = false;
         s.rx_fault_published = s.tx_fault_published = false;
         s.verbs.ethernet_reset_confirmed();
         if (!wants_ip() || !s.verbs.ethernet_steer(s.eth_steering, q, cx5::EthernetSteeringScope::ipv6) ||
             !s.network.multicast_activate())
-            return false;
+            return step(10);
         d.note_arm(s, s.verbs.ethernet_arm(q, true, true));
-        return staged(bytes, true);
+        if (!staged(bytes, true)) return step(11);
+        d.setProperty("RealMLX5BuildStep", uint32_t(0), 32);
+        return true;
     }
     bool staged(uint16_t bytes, bool running) const {
         if (!s.mtu_gate.active() || !controller.packets.drained() || s.network.data_path() || controller.txOpen() ||
@@ -1202,12 +1691,15 @@ public:
         d.setProperty("RealMLX5SystemEthernetAdminUp", s.system_admin_up);
         d.publish_system_path(s.system_enabled, s.system_enabled ? "up" : "inactive");
         controller.packets.reopen();
+        // What the stack sent during the change goes out now, in order.
+        controller.releaseHeld(s.system_enabled);
         fenced = false;
         s.request_poll(1);
     }
     SInt32 contain(const char *reason) {
         s.mtu_gate.close();
         controller.revoke();
+        controller.releaseHeld(false);
         s.network.data_path(false);
         s.system_enabled = false;
         d.ensure_tx_kick(false);
@@ -1281,17 +1773,37 @@ class RealMLX5CX5Native::MtuChange {
         if (!engine.retired() || !binding() || !pair.refresh(frame) || !engine.retired() || !binding() ||
             !pair.current())
             return false;
-        out = {Provider::MtuPhysicalScope::dedicated_pair, Provider::MtuEngineRetirement::complete, s.mtu_binding,
-               pair.guard()};
+        out = {pair.single() ? Provider::MtuPhysicalScope::single_function : Provider::MtuPhysicalScope::dedicated_pair,
+               Provider::MtuEngineRetirement::complete, s.mtu_binding, pair.guard()};
         return true;
     }
     bool verify(uint16_t bytes, bool running) {
         // verify_mtu is the last firmware observation. No intervening
         // command or engine mutation by this caller until settlement.
-        return binding() && engine.staged(bytes, running) && pair.refresh(uint16_t(bytes + 22)) && link(running) &&
-               engine.staged(bytes, running) && binding() && pair.current() &&
-               s.verbs.verify_mtu(lease, bytes, successor) && pair.current() && binding() &&
-               engine.staged(bytes, running);
+        // Which observation failed is recorded: the caller's refusal names
+        // only the stage, and a port fenced by it says nothing more.
+        // 1 binding, 2 engine not staged, 3 the pair's functions, 4 link,
+        // 5 the firmware's MTU, 6 any of them changed during the check.
+        unsigned at = 0;
+        if (!binding())
+            at = 1;
+        else if (!engine.staged(bytes, running))
+            at = 2;
+        else if (!pair.refresh(uint16_t(bytes + 22)))
+            at = 3;
+        else if (!link(running))
+            at = 4;
+        else if (!engine.staged(bytes, running) || !binding() || !pair.current())
+            at = 6;
+        else if (!s.verbs.verify_mtu(lease, bytes, successor))
+            at = 5;
+        else if (!pair.current() || !binding() || !engine.staged(bytes, running))
+            at = 6;
+        if (at) {
+            d.setProperty("RealMLX5MtuVerifyStep", at, 32);
+            d.setProperty("RealMLX5MtuVerifyRunning", running);
+        }
+        return !at;
     }
     SInt32 restore() {
         if (publishing || !pair.current() || !attached(old)) return contain("mtu-rollback-authority-lost");
@@ -1304,11 +1816,20 @@ class RealMLX5CX5Native::MtuChange {
         bool running = engine.wants_ip() && active;
         auto &caps = s.capabilities;
         for (;;) {
-            if (engine.build(old, running, nullptr) && engine.staged(old, running) &&
-                caps.verifyCommittedMtu(pin, caps.attachmentEpoch(), caps.generation(), old, caps.revision(),
-                                        running) &&
-                verify(old, running))
-                break;
+            // 1 build (RealMLX5BuildStep), 2 not staged, 3 the stack's
+            // committed MTU, 4 verification (RealMLX5MtuVerifyStep).
+            unsigned failed = 0;
+            if (!engine.build(old, running, nullptr))
+                failed = 1;
+            else if (!engine.staged(old, running))
+                failed = 2;
+            else if (!caps.verifyCommittedMtu(pin, caps.attachmentEpoch(), caps.generation(), old, caps.revision(),
+                                              running))
+                failed = 3;
+            else if (!verify(old, running))
+                failed = 4;
+            if (!failed) break;
+            d.setProperty("RealMLX5MtuRestoreStep", failed, 32);
             // DOWN can arrive after grantLro (even during final verification).
             // That generation is spent. Retire it and prove a fresh cold one
             // under the same lease, without adopting a racing UP watermark.
@@ -1343,18 +1864,87 @@ public:
               uint16_t from, uint16_t to)
         : d(driver), s(state), port(interface), pin(ifp), index(ifnet_index(ifp)), old(from), target(to),
           successor(s.mtu_binding + 1), engine(d, s) {}
+    // Milliseconds each phase of the change took, written after every
+    // change, and kept apart for the slowest since start: a change that
+    // waits somewhere is found by its phase, long before one that fails.
+    char phases[400]{};
+    uint64_t phase_began = 0, change_began = 0;
+    void mark(const char *name) {
+        const uint64_t now = MtuEngine::now_ms();
+        const size_t used = strlen(phases);
+        if (used + 24 < sizeof phases)
+            snprintf(phases + used, sizeof phases - used, "%s%s=%llu", used ? " " : "", name,
+                     static_cast<unsigned long long>(now - phase_began));
+        phase_began = now;
+    }
     SInt32 run() {
+        change_began = phase_began = MtuEngine::now_ms();
+        // The pools of the queues retired here go to the queues built here
+        // (Hca::ethernet_pool_put).
+        const SInt32 result = change();
+        d.setProperty("RealMLX5PoolsReused", uint64_t(s.hca.ethernet_pool_reused), 32);
+        mark("end");
+#if REALMLX5_DEBUG
+        const uint64_t total = MtuEngine::now_ms() - change_began;
+        char text[480];
+        snprintf(text, sizeof text, "%u>%u result=%d total=%llu fence=%u flush=%u %s", unsigned(old), unsigned(target),
+                 int(result), static_cast<unsigned long long>(total), engine.fence_ms, engine.flush_ms, phases);
+        d.setProperty("RealMLX5MtuLastPhases", text);
+        if (total >= s.mtu_slowest_ms) {
+            s.mtu_slowest_ms = total;
+            d.setProperty("RealMLX5MtuSlowestPhases", text);
+        }
+#endif
+        return result;
+    }
+    SInt32 change() {
+        // "checking" only while the check runs: every way out of it names
+        // the path taken or what refused.
         d.setProperty("RealMLX5MtuScope", "checking");
-        if (!binding() || !pair.acquire(d, port)) return EBUSY;
-        if (!pair.refresh(uint16_t(old + 22)) || !binding()) return EOPNOTSUPP;
-        d.setProperty("RealMLX5MtuScope", "paired");
+        auto stale = [&](SInt32 error) {
+            d.setProperty("RealMLX5MtuScope", "interface-binding-stale");
+            return error;
+        };
+        if (!binding()) return stale(EBUSY);
+        mark("binding");
+        const bool acquired = pair.acquire(d, port);
+        mark("acquire");
+        {
+            const size_t used = strlen(phases);
+            if (used + 72 < sizeof phases)
+                snprintf(phases + used, sizeof phases - used, " tries=%u longest=%u refused=%.32s", pair.acquire_tries,
+                         pair.acquire_longest_ms, pair.acquire_refusal ? pair.acquire_refusal : "-");
+        }
+        if (!acquired) return EBUSY;
+        if (!pair.refresh(uint16_t(old + 22))) return EOPNOTSUPP;
+        mark("refresh");
+        if (!binding()) return stale(EOPNOTSUPP);
+        d.setProperty("RealMLX5MtuScope", pair.single() ? "single-function" : "paired");
         const auto result = s.verbs.reserve_mtu(pin, index, s.mtu_binding, old, target, lease);
+        {
+            // Of the reservation: the waits for the command lock and then
+            // for the provider's.
+            uint64_t command_ns = 0, provider_ns = 0;
+            absolutetime_to_nanoseconds(s.verbs.mtu_reserve_wait(0), &command_ns);
+            absolutetime_to_nanoseconds(s.verbs.mtu_reserve_wait(1), &provider_ns);
+            const size_t used = strlen(phases);
+            if (used + 48 < sizeof phases)
+                snprintf(phases + used, sizeof phases - used, " cmdlock=%llu lock=%llu",
+                         static_cast<unsigned long long>(command_ns / 1000000),
+                         static_cast<unsigned long long>(provider_ns / 1000000));
+        }
         if (result != Admission::reserved) return result == Admission::invalid ? EINVAL : EBUSY;
-        if (!engine.drain(old) || !pair.current() || !binding()) return cancel(EBUSY);
+        mark("reserve");
+        const bool drained = engine.drain(old);
+        mark("drain");
+        if (!drained || !pair.current() || !binding()) return cancel(EBUSY);
         if (!baseline()) return contain("mtu-original-mismatch");
         if (!link(engine.running()) || !pair.refresh(uint16_t(old + 22)) || !binding() || !pair.current())
             return cancel(EBUSY);
-        if (!engine.retire(nullptr)) return contain("mtu-retirement-failed");
+        mark("baseline");
+        const bool retired = engine.retire(nullptr);
+        mark("retire");
+        if (!retired) return contain("mtu-retirement-failed");
         if (!pair.current() || !engine.renew()) return restore();
         auto &caps = s.capabilities;
         const bool running = engine.wants_ip();
@@ -1363,12 +1953,21 @@ public:
             true};
         if (caps.prepareColdMtu(request, ticket, claim) != Caps::MtuPrepareResult::prepared) return restore();
         prepared = true;
+        mark("prepare");
         Provider::MtuWriteAuthority proof{};
         if (!authority(uint16_t(old + 22), proof) || (running && !engine.wants_ip()) ||
             s.verbs.apply_mtu(lease, proof) != Provider::MtuApplyResult::applied || !pair.current() || !attached(old) ||
-            !link(running) || !engine.build(target, running, &ticket) || !verify(target, running))
+            !link(running))
             return restore();
+        mark("apply");
+        const bool built = engine.build(target, running, &ticket);
+        mark("build");
+        if (!built) return restore();
+        const bool verified = verify(target, running);
+        mark("verify");
+        if (!verified) return restore();
         const Commit committed = caps.commitPreparedMtu(claim, publish, this);
+        mark("commit");
         if (committed == Commit::aborted || committed == Commit::refused) return restore();
         if (committed != Commit::committed || !publishing || !attached(target) || !pair.current())
             return contain("mtu-publication-uncertain");
@@ -2071,6 +2670,19 @@ bool RealMLX5CX5Native::system_publish_deferred() {
             s.system_activation_cancelled = false;
             s.system_activation_busy = true;
             __atomic_store_n(&s.system_building, true, __ATOMIC_RELEASE);
+            // A profile left programmed by the last down is only reopened.
+            // One of another size than is now asked for is taken apart first,
+            // as after a failed activation, and built again below.
+            if (s.eth_profile == State::EtherProfile::active && s.eth_stage == cx5::EthernetStage::ip &&
+                (s.eth_profile_size_next != s.eth_profile_size || s.profile_rebuild)) {
+                if (!engine.retire(nullptr) || !engine.renew()) {
+                    engine.contain("profile-size-retirement-failed");
+                    return true;
+                }
+                s.eth_probed = false;
+                profile_reset(s);
+            }
+            s.profile_rebuild = false;
             ensure_tx_kick(true);
             const bool parked = s.eth_profile == State::EtherProfile::active && s.eth_stage == cx5::EthernetStage::ip;
             IOReturn status = kIOReturnUnsupported;
@@ -2234,6 +2846,290 @@ bool RealMLX5CX5Native::network_link(void *context) {
     return self && self->state_ && self->state_->active;
 }
 
+bool RealMLX5CX5Native::network_send_address(void *context, uint64_t physical, uint32_t bytes, uint64_t &dma) {
+    auto *self = static_cast<RealMLX5CX5Native *>(context);
+    if (!self || !self->state_) return false;
+    auto &s = *self->state_;
+    // Behind an IOMMU there is none: network_send_map makes one for the
+    // packet, when sending without the copy is asked for there.
+    if (s.hca.transport.send_address(physical, bytes, dma)) return true;
+#if REALMLX5_SEND_MAP_CACHE
+    // Disabled in ordinary builds: see REALMLX5_SEND_MAP_CACHE above.
+    return s.send_map.lookup(physical, bytes, dma);
+#else
+    return false;
+#endif
+}
+
+// The maintainer of the send mappings. It maps the pages senders asked for
+// and lets go of the ones not used for ten seconds; none of it waits.
+void RealMLX5CX5Native::send_map_call(void *owner, void *call) {
+    auto *self = static_cast<RealMLX5CX5Native *>(owner);
+    if (!self) return;
+    // Counted while inside, then the flag read: the stop clears the flag
+    // and waits for the count (the kernel exports no cancel that waits).
+    __atomic_fetch_add(&self->send_map_inside_, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&self->send_map_run_, __ATOMIC_SEQ_CST) && self->state_) {
+        uint64_t now = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+        self->state_->send_map.service(uint32_t(now / 100000000ull)); // tenths of a second
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+        if (__atomic_load_n(&self->send_map_run_, __ATOMIC_SEQ_CST))
+            thread_call_enter1_delayed(static_cast<thread_call_t>(call), call, deadline);
+    }
+    __atomic_fetch_sub(&self->send_map_inside_, 1u, __ATOMIC_SEQ_CST);
+}
+
+// Registered memory found the mapping window full: the send mappings give
+// way. The keeper empties the table as the sends using it finish, which
+// takes a few of its passes; this waits for that, half a second at most.
+bool RealMLX5CX5Native::send_map_shed(void *owner) {
+    auto *self = static_cast<RealMLX5CX5Native *>(owner);
+    if (!self || !self->state_ || !__atomic_load_n(&self->send_map_run_, __ATOMIC_ACQUIRE)) return false;
+    auto &map = self->state_->send_map;
+    const uint32_t before = map.live();
+    if (!before) return false;
+    map.shed();
+    for (unsigned wait = 0; wait < 5 && map.live(); ++wait)
+        IOSleep(100);
+    return map.live() < before;
+}
+
+// Nanoseconds spent making and removing mappings, all interfaces.
+static uint64_t send_map_ns[2];
+
+void RealMLX5CX5Native::send_map_start() {
+    if (!state_ || send_map_thread_) return;
+    auto &s = *state_;
+    cx5::SendMap::Ops ops;
+    ops.context = this;
+    ops.map = [](void *context, uint64_t physical, uint64_t &dma, void *&handle) {
+        auto *self = static_cast<RealMLX5CX5Native *>(context);
+        // What a mapping costs, for the choice between keeping mappings
+        // and making one for each send.
+        uint64_t before = 0, after = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &before);
+        const bool mapped = self->state_->hca.transport.send_page_map(physical, PAGE_SIZE, dma, handle);
+        absolutetime_to_nanoseconds(mach_absolute_time(), &after);
+        __atomic_fetch_add(&send_map_ns[0], after - before, __ATOMIC_RELAXED);
+        return mapped;
+    };
+    ops.unmap = [](void *context, void *handle) {
+        uint64_t before = 0, after = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &before);
+        static_cast<RealMLX5CX5Native *>(context)->state_->hca.transport.send_page_unmap(handle);
+        absolutetime_to_nanoseconds(mach_absolute_time(), &after);
+        __atomic_fetch_add(&send_map_ns[1], after - before, __ATOMIC_RELAXED);
+    };
+    ops.quiet = [](void *context) {
+        return static_cast<RealMLX5CX5Native *>(context)->state_->verbs.ethernet_tx_quiet();
+    };
+    ops.advance = [](void *context) {
+        return static_cast<RealMLX5CX5Native *>(context)->state_->hca.ethernet_tx_held_advance();
+    };
+    // A sender asks for a page: the keeper's call is entered at once (a
+    // call that is pending for later is brought forward).
+    ops.wanted = [](void *context) {
+        auto *self = static_cast<RealMLX5CX5Native *>(context);
+        if (!__atomic_load_n(&self->send_map_run_, __ATOMIC_SEQ_CST)) return;
+        if (auto call = static_cast<thread_call_t>(__atomic_load_n(&self->send_map_thread_, __ATOMIC_ACQUIRE)))
+            (void)thread_call_enter1(call, call);
+    };
+    ops.drained = [](void *context, uint32_t generation) {
+        return static_cast<RealMLX5CX5Native *>(context)->state_->hca.ethernet_tx_held_drained(generation);
+    };
+    s.send_map.bind(ops, PAGE_SHIFT);
+    s.verbs.window_shed(send_map_shed, this);
+    s.send_map.limit(uint32_t((uint64_t(s.send_map_megabytes) << 20) >> PAGE_SHIFT));
+    auto call = thread_call_allocate(send_map_call, this);
+    if (!call) return;
+    send_map_thread_ = call;
+    __atomic_store_n(&send_map_run_, true, __ATOMIC_RELEASE);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+    thread_call_enter1_delayed(call, call, deadline);
+}
+
+// With the senders stopped and the send queues destroyed: nothing reads
+// through a mapping any more, so they all go. Should a send still be held
+// (queues that could not be destroyed), the mappings stay with it.
+void RealMLX5CX5Native::send_map_stop() {
+    if (!send_map_thread_) return;
+    auto call = static_cast<thread_call_t>(send_map_thread_);
+    __atomic_store_n(&send_map_run_, false, __ATOMIC_SEQ_CST);
+    // A call under way may arm itself once more before it reads the flag:
+    // cancel, wait for it to leave, and cancel what it armed.
+    for (unsigned wait = 0; wait < 5000; ++wait) {
+        (void)thread_call_cancel(call);
+        if (!__atomic_load_n(&send_map_inside_, __ATOMIC_SEQ_CST)) break;
+        IOSleep(1);
+    }
+    (void)thread_call_cancel(call);
+    (void)thread_call_free(call);
+    send_map_thread_ = nullptr;
+    if (!state_) return;
+    auto &s = *state_;
+    s.send_map.close();
+    for (uint32_t pass = 0; pass < 8 && s.send_map.live(); ++pass)
+        s.send_map.service(pass);
+    if (s.send_map.live()) IOLog("realmlx5 native: %u send mappings left in place\n", s.send_map.live());
+}
+
+// The mapping made for each packet now held, by packet. A packet's entry
+// is one of a few places its address selects; with all of them taken the
+// send is copied. Only the thread that has the packet touches its entry.
+namespace {
+struct SendLease {
+    void *packet;
+    cx5_native::Transport *transport;
+    void *run;
+};
+constexpr unsigned send_lease_entries = 2048, send_lease_window = 8;
+SendLease send_leases[send_lease_entries];
+uint32_t send_leases_live;
+// Nanoseconds mapping and unmapping, the pages and the sends mapped, and
+// the sends that found no place or no mapping.
+uint64_t send_lease_pages, send_lease_sends, send_lease_refused;
+#if REALMLX5_DEBUG
+uint64_t send_lease_ns[2];
+#endif
+// Packets whose send is done, waiting for their mapping to be undone and
+// themselves freed, away from the thread that took the completion.
+mbuf_t send_done_list;
+uint32_t send_done_waiting;
+uint64_t send_done_inline;
+thread_call_t send_done_call;
+constexpr uint32_t send_done_most = 8192;
+
+unsigned send_lease_home(const void *packet) {
+    return unsigned((uint64_t(uintptr_t(packet) >> 6) * 0x9e3779b97f4a7c15ull) >> 40) & (send_lease_entries - 1);
+}
+
+SendLease *send_lease_find(void *packet, bool claim) {
+    const unsigned home = send_lease_home(packet);
+    for (unsigned i = 0; i < send_lease_window; ++i) {
+        SendLease &lease = send_leases[(home + i) & (send_lease_entries - 1)];
+        if (__atomic_load_n(&lease.packet, __ATOMIC_ACQUIRE) == packet) return &lease;
+    }
+    if (!claim) return nullptr;
+    for (unsigned i = 0; i < send_lease_window; ++i) {
+        SendLease &lease = send_leases[(home + i) & (send_lease_entries - 1)];
+        void *empty = nullptr;
+        if (__atomic_compare_exchange_n(&lease.packet, &empty, packet, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            lease.run = nullptr;
+            lease.transport = nullptr;
+            __atomic_fetch_add(&send_leases_live, 1u, __ATOMIC_RELAXED);
+            return &lease;
+        }
+    }
+    return nullptr;
+}
+
+void send_lease_end(SendLease *lease) {
+#if REALMLX5_DEBUG
+    // Timed in a debug build only: two clock reads a send.
+    uint64_t before = 0, after = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &before);
+#endif
+    if (lease->run && lease->transport) lease->transport->send_pages_unmap(lease->run);
+#if REALMLX5_DEBUG
+    absolutetime_to_nanoseconds(mach_absolute_time(), &after);
+    __atomic_fetch_add(&send_lease_ns[1], after - before, __ATOMIC_RELAXED);
+#endif
+    lease->run = nullptr;
+    __atomic_fetch_sub(&send_leases_live, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&lease->packet, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+}
+
+// Everything waiting: unmapped, then freed.
+void send_done_work(thread_call_param_t, thread_call_param_t) {
+    for (;;) {
+        mbuf_t list = __atomic_exchange_n(&send_done_list, mbuf_t(nullptr), __ATOMIC_ACQ_REL);
+        if (!list) return;
+        while (list) {
+            mbuf_t next = mbuf_nextpkt(list);
+            mbuf_setnextpkt(list, nullptr);
+            if (SendLease *lease = send_lease_find(list, false)) send_lease_end(lease);
+            mbuf_freem(list);
+            __atomic_fetch_sub(&send_done_waiting, 1u, __ATOMIC_RELAXED);
+            list = next;
+        }
+    }
+}
+} // namespace
+
+bool RealMLX5CX5Native::network_send_map(void *context, void *packet, const uint64_t *pages, uint32_t count,
+                                         uint64_t *dma) {
+    auto *self = static_cast<RealMLX5CX5Native *>(context);
+    if (!self || !self->state_ || !packet || !pages || !dma || !count) return false;
+    SendLease *lease = send_lease_find(packet, true);
+    if (!lease || lease->run) {
+        __atomic_fetch_add(&send_lease_refused, 1, __ATOMIC_RELAXED);
+        return false;
+    }
+#if REALMLX5_DEBUG
+    uint64_t before = 0, after = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &before);
+#endif
+    auto &transport = self->state_->hca.transport;
+    void *run = transport.send_pages_map(pages, count, dma);
+#if REALMLX5_DEBUG
+    absolutetime_to_nanoseconds(mach_absolute_time(), &after);
+    __atomic_fetch_add(&send_lease_ns[0], after - before, __ATOMIC_RELAXED);
+#endif
+    if (!run) {
+        lease->transport = nullptr;
+        send_lease_end(lease);
+        __atomic_fetch_add(&send_lease_refused, 1, __ATOMIC_RELAXED);
+        return false;
+    }
+    lease->transport = &transport;
+    lease->run = run;
+    __atomic_fetch_add(&send_lease_pages, count, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&send_lease_sends, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
+void RealMLX5CX5Native::network_send_forget(void *packet) {
+    if (!packet || !__atomic_load_n(&send_leases_live, __ATOMIC_RELAXED)) return;
+    if (SendLease *lease = send_lease_find(packet, false)) send_lease_end(lease);
+}
+
+// A held packet whose send is done. One with a mapping is handed to the
+// thread that undoes mappings, so that the completion path does not wait
+// for the IOMMU; the page stays mapped only while the packet lives.
+void RealMLX5CX5Native::network_send_release(void *packet) {
+    if (!packet) return;
+    auto m = static_cast<mbuf_t>(packet);
+    if (__atomic_load_n(&send_leases_live, __ATOMIC_RELAXED) && send_lease_find(packet, false)) {
+        if (send_done_call && __atomic_load_n(&send_done_waiting, __ATOMIC_RELAXED) < send_done_most) {
+            __atomic_fetch_add(&send_done_waiting, 1u, __ATOMIC_RELAXED);
+            mbuf_t head = __atomic_load_n(&send_done_list, __ATOMIC_ACQUIRE);
+            do {
+                mbuf_setnextpkt(m, head);
+            } while (
+                !__atomic_compare_exchange_n(&send_done_list, &head, m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+            (void)thread_call_enter(send_done_call);
+            return;
+        }
+        __atomic_fetch_add(&send_done_inline, 1, __ATOMIC_RELAXED);
+        network_send_forget(packet);
+    }
+    mbuf_freem(m);
+}
+
+// At a port's stop, after its queues gave their packets back: nothing of
+// it may still be waiting or in the other thread's hands when its
+// transport goes.
+void RealMLX5CX5Native::network_send_drain() {
+    for (unsigned tries = 0; tries < 1000; ++tries) {
+        send_done_work(nullptr, nullptr);
+        if (!__atomic_load_n(&send_done_waiting, __ATOMIC_ACQUIRE)) break;
+        IOSleep(1);
+    }
+}
+
 int RealMLX5CX5Native::network_transmit(void *context, const cx5::EthernetFrameSource &frame, uint16_t &bytes) {
     bytes = 0;
     auto *self = static_cast<RealMLX5CX5Native *>(context);
@@ -2242,7 +3138,11 @@ int RealMLX5CX5Native::network_transmit(void *context, const cx5::EthernetFrameS
     // Admission is the only data-path gate output needs. It is withdrawn
     // before stop drains producers, so this path never reads mutable stage or
     // topology fields outside their locks.
-    return s.verbs.ethernet_try_transmit(s.eth_queues, frame, bytes);
+    const int status = s.verbs.ethernet_try_transmit(s.eth_queues, frame, bytes);
+    // A frame refused because the queues are stopped (a restart of the
+    // port, an MTU change) is lost to the stack like one on a dead link.
+    if (status == ENETDOWN) __atomic_fetch_add(&s.tx_refused_stopped, 1, __ATOMIC_RELAXED);
+    return status;
 }
 
 void RealMLX5CX5Native::network_service(void *context) {
@@ -2251,6 +3151,12 @@ void RealMLX5CX5Native::network_service(void *context) {
     auto &s = *self->state_;
     // Called from output(): only the completion-driven TX pump, never a
     // blocking wait for the provider lock and never a BSD call.
+    if (s.verbs.ethernet_tx_lanes()) {
+        // The frame's own queue was serviced where it was staged. Only a
+        // queue left with work and no owner needs the workloop's attention.
+        if (s.verbs.ethernet_tx_take_lane_deferred()) self->request_tx_kick();
+        return;
+    }
     bool deferred = false;
     (void)s.verbs.ethernet_tx_service(s.eth_queues, &deferred);
     // The inline kicks may both have lost a provider try-lock. If software LRO
@@ -2342,10 +3248,153 @@ void RealMLX5CX5Native::tx_kick_action(OSObject *owner, IOInterruptEventSource *
     // existing 50 ms watchdog is the backstop; never re-signal from here.
     s.tx_kick_runs++;
     bool deferred = false;
-    const bool progress = s.verbs.ethernet_tx_service(s.eth_queues, &deferred);
+    const bool progress = self->signal_tx_workers() || s.verbs.ethernet_tx_service(s.eth_queues, &deferred);
     if (progress) s.tx_kick_progress++;
     if (deferred) s.tx_kick_deferred++;
     IOLockUnlock(self->control_);
+}
+
+// One wake of a send worker: the send completions and staged frames of its
+// group of send queues. Nothing here waits for the workloop.
+void RealMLX5CX5Native::tx_worker_action(OSObject *owner, IOInterruptEventSource *source, int) {
+    auto *self = OSDynamicCast(RealMLX5CX5Native, owner);
+    if (!self || !self->state_ || !source) return;
+    auto &s = *self->state_;
+    if (__atomic_load_n(&s.tx_worker_stop, __ATOMIC_ACQUIRE)) return;
+    // The array is scanned without a lock: teardown removes every source
+    // through its loop, which waits for this call, before it clears one.
+    unsigned index = State::tx_workers_max;
+    for (unsigned i = 0; i < State::tx_workers_max; ++i)
+        if (s.tx_worker[i].source == source) index = i;
+    if (index == State::tx_workers_max) return;
+    auto &w = s.tx_worker[index];
+    if (!w.lock) return;
+    IOLockLock(w.lock);
+    // Cleared before the queues are looked at: a signal after this point
+    // schedules another run, one before it is covered by this run.
+    __atomic_store_n(&w.pending, false, __ATOMIC_RELEASE);
+    const unsigned count = s.tx_worker_count;
+    if (__atomic_load_n(&s.tx_worker_stop, __ATOMIC_ACQUIRE) || index >= count) {
+        IOLockUnlock(w.lock);
+        return;
+    }
+    {
+        // The same admission an output call holds: a fenced or closed packet
+        // gate refuses it, and the transition waits for it to be released.
+        cx5_native::ManagedPacketGate::Pin service(s.system_controller ? &s.system_controller->packets : nullptr);
+        if (service) {
+            ++w.runs;
+            cx5_native::AppleProvider::EthernetTxPass pass;
+            bool progress = false;
+            // A queue whose senders kept asking is looked at again here,
+            // a bounded number of times, and not by signalling this source
+            // from its own thread.
+            for (unsigned round = 0; round < 4; ++round) {
+                pass.deferred = false;
+                progress = s.verbs.ethernet_tx_lane_group(s.eth_queues, index, count, pass) || progress;
+                if (!pass.deferred || __atomic_load_n(&s.tx_worker_stop, __ATOMIC_ACQUIRE)) break;
+            }
+            if (progress) ++w.progress;
+            if (pass.deferred) ++w.deferred;
+            w.completed += pass.completed;
+            w.posted += pass.posted;
+        }
+    }
+    IOLockUnlock(w.lock);
+}
+
+// Make the send workers the registry asked for, if this engine services its
+// send queues separately. Called with control_ held, after the engine has
+// started. Not having them is not an error: the workloop then services the
+// send queues as before.
+void RealMLX5CX5Native::setup_tx_worker_loops() {
+    if (!state_) return;
+    teardown_tx_worker_loops();
+    auto &s = *state_;
+    unsigned count = s.tx_worker_wanted;
+    if (count > State::tx_workers_max) count = State::tx_workers_max;
+    if (count > s.eth_queues.tx_count) count = s.eth_queues.tx_count;
+    if (!s.verbs.ethernet_tx_lanes()) count = 0;
+    setProperty("RealMLX5EthTxDirectActive", s.verbs.ethernet_tx_lanes());
+    for (unsigned i = 0; i < count; ++i) {
+        auto &w = s.tx_worker[i];
+        w = State::TxWorker{};
+        w.lock = IOLockAlloc();
+        w.loop = IOWorkLoop::workLoop();
+        if (w.lock && w.loop) {
+            w.source = IOInterruptEventSource::interruptEventSource(this, tx_worker_action, nullptr, 0);
+            if (w.source && w.loop->addEventSource(w.source)) {
+                w.source->release();
+                w.source = nullptr;
+            }
+        }
+        if (!w.lock || !w.loop || !w.source) {
+            teardown_tx_worker_loops();
+            setProperty("RealMLX5EthTxWorkersActive", uint64_t(0), 32);
+            return;
+        }
+    }
+    s.tx_worker_count = count;
+    __atomic_store_n(&s.tx_worker_stop, count == 0, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < count; ++i)
+        s.tx_worker[i].source->enable();
+    setProperty("RealMLX5EthTxWorkersActive", count, 32);
+}
+
+// End the send workers: no new pass starts, each source is taken out
+// through its own loop (which waits for a pass in progress), each worker's
+// lock is taken once more to be sure, and only then is anything released.
+// Called with control_ held, or where nothing can signal a worker any more;
+// safe to call when there are none.
+void RealMLX5CX5Native::teardown_tx_worker_loops() {
+    if (!state_) return;
+    auto &s = *state_;
+    __atomic_store_n(&s.tx_worker_stop, true, __ATOMIC_RELEASE);
+    for (auto &w : s.tx_worker)
+        if (w.source) w.source->disable();
+    for (auto &w : s.tx_worker)
+        if (w.source && w.loop) w.loop->removeEventSource(w.source);
+    for (auto &w : s.tx_worker)
+        if (w.lock) {
+            IOLockLock(w.lock);
+            IOLockUnlock(w.lock);
+        }
+    s.tx_worker_count = 0;
+    for (auto &w : s.tx_worker) {
+        if (w.source) {
+            w.source->release();
+            w.source = nullptr;
+        }
+        if (w.loop) {
+            w.loop->release();
+            w.loop = nullptr;
+        }
+        if (w.lock) {
+            IOLockFree(w.lock);
+            w.lock = nullptr;
+        }
+        __atomic_store_n(&w.pending, false, __ATOMIC_RELEASE);
+    }
+}
+
+// Wake every send worker that is not already about to run. Workloop only,
+// with control_ held. False when there are no workers: the caller then
+// services the send queues itself.
+bool RealMLX5CX5Native::signal_tx_workers() {
+    if (!state_) return false;
+    auto &s = *state_;
+    const unsigned count = s.tx_worker_count;
+    if (!count || __atomic_load_n(&s.tx_worker_stop, __ATOMIC_ACQUIRE)) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        auto &w = s.tx_worker[i];
+        bool expected = false;
+        if (!w.source ||
+            !__atomic_compare_exchange_n(&w.pending, &expected, true, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            continue;
+        ++w.signals;
+        w.source->interruptOccurred(nullptr, nullptr, 0);
+    }
+    return true;
 }
 
 bool RealMLX5CX5Native::network_multicast(void *context, const uint8_t mac[6], bool join) {
@@ -2392,7 +3441,7 @@ bool RealMLX5CX5Native::deliver_frames(bool *pending) {
     auto finish = [&]() -> bool {
         bool staged = s.rx_pending;
         if (s.eth_queues.rx_workers > 1) {
-            for (unsigned w = 0; w < s.eth_queues.rx_workers; ++w)
+            for (unsigned w = 0; w < (s.eth_queues.channels ? 1u : s.eth_queues.rx_workers); ++w)
                 staged = staged || s.eth_queues.rx_shard(w).count() > 0;
         } else
             staged = staged || s.eth_queues.rx_ring.count() > 0;
@@ -2434,6 +3483,8 @@ bool RealMLX5CX5Native::deliver_frames(bool *pending) {
         return copied;
     };
     const unsigned workers = s.eth_queues.rx_workers;
+    // The other shards are their channels' own; this thread has shard 0.
+    const bool channels = s.eth_queues.channels != 0;
     cx5_native::RdmaNetwork::RxBatch batch{};
     unsigned units = 0;
     while (units < cx5::ethernet_rx_ready_slots) {
@@ -2448,11 +3499,11 @@ bool RealMLX5CX5Native::deliver_frames(bool *pending) {
             return finish();
         }
         unsigned shard = workers > 1 ? (s.rx_pending ? s.rx_pending_worker : s.rx_delivery_shard) : 0;
-        if (shard >= workers) shard = 0;
+        if (shard >= workers || channels) shard = 0;
         cx5::EthernetRxRing::View view{};
         bool found = workers > 1 ? s.verbs.ethernet_peek_frame_shard(s.eth_queues, shard, view)
                                  : s.verbs.ethernet_peek_frame(s.eth_queues, view);
-        if (!found && workers > 1 && !s.rx_pending) {
+        if (!found && workers > 1 && !s.rx_pending && !channels) {
             for (unsigned off = 1; off < workers; ++off) {
                 shard = (s.rx_delivery_shard + off) % workers;
                 if (s.verbs.ethernet_peek_frame_shard(s.eth_queues, shard, view)) {
@@ -2593,17 +3644,31 @@ void RealMLX5CX5Native::completion_action(OSObject *owner, IOInterruptEventSourc
     // completion queue. The provider refuses once it is quiescing.
     auto *self = OSDynamicCast(RealMLX5CX5Native, owner);
     if (!self || self->stopping_ || !self->state_) return;
-    (void)self->state_->verbs.completion_interrupt();
+    self->completion_pass();
+}
+// On the workloop, from the completion vector or, where the function has one
+// interrupt for everything, from that one.
+void RealMLX5CX5Native::completion_pass() {
+    (void)state_->verbs.completion_interrupt();
     // Page faults the card reported are resolved on a thread: that wires
     // memory and waits for the card.
-    if (self->state_->verbs.faults_waiting() && !self->fault_closed_ &&
-        !__atomic_exchange_n(&self->fault_busy_, true, __ATOMIC_ACQ_REL)) {
-        if (auto call = thread_call_allocate(fault_call, self)) {
-            self->retain();
+    if (state_->verbs.faults_waiting() && !fault_closed_ &&
+        !__atomic_exchange_n(&fault_busy_, true, __ATOMIC_ACQ_REL)) {
+        if (auto call = thread_call_allocate(fault_call, this)) {
+            retain();
             thread_call_enter1(call, call);
         } else
-            __atomic_store_n(&self->fault_busy_, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&fault_busy_, false, __ATOMIC_RELEASE);
     }
+}
+// Ethernet stops taking interrupts. Where RDMA's completion events share the
+// one interrupt, that source stays on for them: interrupt_action finds
+// Ethernet not in interrupt mode and leaves its queues alone.
+void RealMLX5CX5Native::ethernet_interrupts_off() {
+    interrupt_mode_ = false;
+    if (interrupt_ && !(completion_shared_ && state_ && state_->hca.completion_events) && !ring_live_)
+        interrupt_->disable();
+    if (interrupt2_) interrupt2_->disable();
 }
 // No fault is resolved from here on, and none is being resolved on return:
 // before the provider is quiesced, and before its state goes.
@@ -2631,6 +3696,15 @@ void RealMLX5CX5Native::interrupt_action(OSObject *owner, IOInterruptEventSource
     auto *self = OSDynamicCast(RealMLX5CX5Native, owner);
     if (!self || self->stopping_ || !self->state_) return;
     auto &s = *self->state_;
+    // In a virtual machine the first interrupt may also be another machine's
+    // ring, which the machine's IOMMU driver hands to whoever waits for it.
+    if (self->ring_live_ && source == self->interrupt_ &&
+        self->ring_to_->callPlatformFunction(self->ring_name_, false, nullptr, nullptr, nullptr, nullptr) !=
+            kIOReturnSuccess)
+        self->ring_live_ = false;
+    // No vector of RDMA's own: its completion events come on vector 0,
+    // whatever Ethernet is doing, so that is looked at first.
+    if (self->completion_shared_ && source == self->interrupt_ && s.hca.completion_events) self->completion_pass();
     cx5_native::ManagedPacketGate::Pin service(s.system_controller ? &s.system_controller->packets : nullptr);
     if (!service) return;
     // Attribute the wakeup to the vector that raised it. Both vectors run the
@@ -2731,6 +3805,164 @@ unsigned RealMLX5CX5Native::rx_worker_index(IOInterruptEventSource *source) cons
         if (state_->rx_worker[i].source == source) return i;
     return cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max;
 }
+// A staged frame's queue belongs to a channel: wake it once and let it post.
+// Called on any sending thread, with the send path's pin held.
+bool RealMLX5CX5Native::tx_handoff(void *context, unsigned queue) {
+    auto *self = static_cast<RealMLX5CX5Native *>(context);
+    if (!self || !self->state_) return false;
+    auto &s = *self->state_;
+    if (!s.tx_handoff || !s.handoff_lock || !s.eth_queues.channel_tx || !s.eth_queues.rx_workers) return false;
+    const unsigned worker = queue % s.eth_queues.rx_workers;
+    if (!worker || worker >= cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max) return false;
+    auto &w = s.rx_worker[worker];
+    // Already told and not yet looking: it will see this frame.
+    if (__atomic_load_n(&w.tx_wake, __ATOMIC_SEQ_CST)) return true;
+    bool woken = false;
+    IOSimpleLockLock(s.handoff_lock);
+    if (w.wake) {
+        if (!__atomic_exchange_n(&w.tx_wake, true, __ATOMIC_SEQ_CST)) {
+            ++w.tx_handoffs;
+            w.wake->interruptOccurred(nullptr, nullptr, 0);
+        }
+        woken = true;
+    }
+    IOSimpleLockUnlock(s.handoff_lock);
+    return woken;
+}
+
+// A channel: one receive worker's interrupt on its own thread. It takes its
+// event queue's events, polls its completion queues, copies and hands the
+// frames to the stack, and asks for the next interrupt, with no part for the
+// workloop. It holds its own lock throughout, which is what the teardown
+// waits on; a frame it cannot deliver is dropped and counted, never kept.
+void RealMLX5CX5Native::rx_channel_action(OSObject *owner, IOInterruptEventSource *source, int) {
+    auto *self = OSDynamicCast(RealMLX5CX5Native, owner);
+    if (!self || self->stopping_ || !self->state_ || !source) return;
+    auto &s = *self->state_;
+    if (__atomic_load_n(&s.rx_worker_stop, __ATOMIC_ACQUIRE)) return;
+    unsigned worker = 0;
+    for (unsigned i = 1; i < s.rx_worker_count; ++i)
+        if (s.rx_worker[i].irq == source) worker = i;
+    if (!worker) return;
+    auto &w = s.rx_worker[worker];
+    if (!w.lock) return;
+    cx5_native::ManagedPacketGate::Pin service(s.system_controller ? &s.system_controller->packets : nullptr);
+    if (!service) return;
+    IOLockLock(w.lock);
+    if (__atomic_load_n(&s.rx_worker_stop, __ATOMIC_ACQUIRE) || worker > s.eth_queues.channels) {
+        IOLockUnlock(w.lock);
+        return;
+    }
+    ++w.irqs;
+    if (!w.tid) w.tid = self->rx_worker_tid(w.loop);
+    const bool kicked = __atomic_exchange_n(&w.kicked, false, __ATOMIC_ACQ_REL);
+    const unsigned events = s.hca.ethernet_channel_drain(s.eth_queues, worker);
+    bool rescue = kicked && !events;
+    auto &ring = s.eth_queues.rx_shard(worker);
+    // Bounded, so one busy channel returns to its loop; what is left raises
+    // the interrupt again as soon as the queues are armed.
+    for (unsigned pass = 0; pass < 16; ++pass) {
+        const unsigned consumed = self->poll_rx_shard(s, worker, false);
+        ++w.passes;
+        if (rescue && consumed) ++w.rescued;
+        rescue = false;
+        cx5_native::RdmaNetwork::RxBatch batch{};
+        auto flush = [&]() {
+            if (!batch.count) return;
+            // Where the stack takes lists on the caller's thread, this
+            // channel is such a thread: it holds no lock of the driver's.
+            if (s.rx_own_input && s.network.submit_rx_own_thread(batch)) {
+                ++w.lists;
+                ++w.own_lists;
+                return;
+            }
+            // One at a time for the port only while the network side asks
+            // for it; after that each channel hands its lists up on its own.
+            const bool serial = s.network.submit_rx_serial();
+            if (serial) IOLockLock(s.rx_deliver_lock);
+            if (s.network.submit_rx(batch) == 0) ++w.lists;
+            if (serial) IOLockUnlock(s.rx_deliver_lock);
+        };
+        bool stop = false;
+        for (;;) {
+            cx5::EthernetRxRing::View view{};
+            uint64_t token = 0;
+            if (!ring.peek_offset(view, 0, token)) break;
+            // Nothing may go to the stack now: the frame is dropped, not
+            // kept, so the completion queue still drains and the interrupt
+            // does not come straight back.
+            if (!s.network.data_path() || s.network.lro_raw_faulted()) {
+                ring.retire();
+                ++w.dropped;
+                ++w.dropped_closed;
+                continue;
+            }
+            if (!batch.has_room(view.bytes)) flush();
+            cx5_native::RdmaNetwork::RxCopy copy{};
+            // A large frame goes up in the buffer it is in, and the slot
+            // takes a spare one; with no spare, or for a small frame, the
+            // bytes are copied as before.
+            bool lent = false;
+            const uint32_t loan_min = s.rx_loan_min;
+            if (loan_min && view.bytes >= loan_min) {
+                if (uint8_t *fresh = cx5_native::RxLoanPool::take()) {
+                    uint8_t *mine = ring.exchange_head_storage(fresh);
+                    if (!mine)
+                        cx5_native::RxLoanPool::give(fresh);
+                    else if (cx5_native::RdmaNetwork::loan_rx(copy, view, mine, s.rx_loan_piece)) {
+                        lent = true;
+                        ++w.loaned;
+                    } else {
+                        ++w.loan_failed;
+                        // Still this thread's, and its bytes intact: back
+                        // under the head, and the copy below reads them.
+                        cx5_native::RxLoanPool::give(ring.exchange_head_storage(mine));
+                    }
+                } else
+                    ++w.loan_misses;
+            }
+            if (!lent) (void)cx5_native::RdmaNetwork::copy_rx(copy, view);
+            cx5::EthernetReceiveStage stage = cx5::EthernetReceiveStage::none;
+            int error = 0;
+            const auto prep = s.network.prepare_rx(batch, view, stage, error, &copy);
+            ring.retire();
+            if (prep == cx5_native::RdmaNetwork::RxPrepState::prepared)
+                ++w.frames;
+            else {
+                ++w.dropped;
+                if (error == ENETDOWN)
+                    ++w.dropped_closed;
+                else if (stage == cx5::EthernetReceiveStage::allocate || stage == cx5::EthernetReceiveStage::copy)
+                    ++w.dropped_memory;
+                if (prep == cx5_native::RdmaNetwork::RxPrepState::terminal) {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        flush();
+        if (stop || !consumed) break;
+    }
+    // Its send queues' completions, where the set gave them to channels. If
+    // the queues turned out not to be serviced one by one, the workloop has
+    // them: ask it for a pass.
+    if (s.eth_queues.channel_tx) {
+        cx5_native::AppleProvider::EthernetTxPass pass;
+        // Before the look: a frame staged after this gets its own wake.
+        __atomic_store_n(&w.tx_wake, false, __ATOMIC_SEQ_CST);
+        if (s.verbs.ethernet_tx_lanes()) {
+            for (unsigned round = 0; round < 4; ++round) {
+                pass.deferred = false;
+                (void)s.verbs.ethernet_tx_lane_group(s.eth_queues, worker, s.eth_queues.rx_workers, pass);
+                if (!pass.deferred) break;
+            }
+            w.tx_completed += pass.completed;
+        } else
+            (void)self->schedule_service_continuation();
+    }
+    (void)s.hca.ethernet_channel_arm(s.eth_queues, worker);
+    IOLockUnlock(w.lock);
+}
 void RealMLX5CX5Native::rx_worker_action(OSObject *owner, IOInterruptEventSource *source, int) {
     auto *self = OSDynamicCast(RealMLX5CX5Native, owner);
     if (!self || !self->state_) return;
@@ -2750,11 +3982,9 @@ void RealMLX5CX5Native::rx_worker_action(OSObject *owner, IOInterruptEventSource
     if (tid) w.tid = tid;
     if (__atomic_load_n(&s.rx_parent_polling, __ATOMIC_ACQUIRE))
         __atomic_add_fetch(&s.rx_poll_overlaps, 1, __ATOMIC_RELAXED);
-    (void)self->poll_rx_shard(s, worker, false);
     // Speculation runs only after the bounded poll, inside the ticket the
     // parent is already waiting on. It times itself privately.
-    if (s.rx_prepare_parallel()) self->prepare_rx_prefix(s, worker, 1);
-    self->deliver_rx_prefix(s, worker);
+    (void)self->run_rx_ticket(s, worker, 1);
     IOLockUnlock(w.lock);
 }
 // Make the receive helper threads: `count` workers in all, the workloop
@@ -2816,6 +4046,64 @@ bool RealMLX5CX5Native::setup_rx_worker_loops(unsigned count) {
             }
         w.source->enable();
     }
+    // Channels, when the queue set was made with them: each helper's vector
+    // on the helper's own loop, then the first request for an interrupt.
+    if (s.eth_queues.channels && s.eth_queues.channels == count - 1) {
+        auto *pci = OSDynamicCast(IOPCIDevice, getProvider());
+        for (unsigned i = 1; pci && i < count; ++i) {
+            auto &w = s.rx_worker[i];
+            w.irqs = w.passes = w.frames = w.dropped = w.lists = w.kicks = w.rescued = w.tx_handoffs = 0;
+            w.kicked = false;
+            w.dropped_closed = w.dropped_memory = w.tx_completed = w.loaned = w.loan_misses = w.loan_failed = 0;
+            w.irq = IOInterruptEventSource::interruptEventSource(this, rx_channel_action, pci,
+                                                                 int(s.hca.ethernet_channel_vector_base + i - 1));
+            if (w.irq && w.loop->addEventSource(w.irq)) {
+                w.irq->release();
+                w.irq = nullptr;
+            }
+            if (!w.irq) {
+                teardown_rx_worker_loops();
+                return false;
+            }
+        }
+        if (!pci) {
+            teardown_rx_worker_loops();
+            return false;
+        }
+        // Buffers that can be lent, under every slot of each channel's ring
+        // and as many again spare, when lending is asked for.
+        if (s.rx_loan_min) {
+            // What the rings still lack, and 1024 spare for this port.
+            uint32_t need = 1024;
+            for (unsigned i = 1; i < count; ++i)
+                for (uint32_t slot = 0; slot < cx5::ethernet_rx_ready_slots; ++slot)
+                    if (!s.eth_queues.rx_shard(i).storage(slot)) ++need;
+            cx5_native::Hca::rx_storage_release = cx5_native::RxLoanPool::give;
+            const uint32_t have = cx5_native::RxLoanPool::available();
+            if (have < need) (void)cx5_native::RxLoanPool::prepare(cx5_native::RxLoanPool::total() + need - have);
+            for (unsigned i = 1; i < count; ++i) {
+                auto &ring = s.eth_queues.rx_shard(i);
+                for (uint32_t slot = 0; slot < cx5::ethernet_rx_ready_slots && !ring.count(); ++slot)
+                    if (!ring.storage(slot)) ring.set_storage(slot, cx5_native::RxLoanPool::take());
+            }
+        }
+        if (!s.handoff_lock) s.handoff_lock = IOSimpleLockAlloc();
+        for (unsigned i = 1; i < count; ++i) {
+            auto &w = s.rx_worker[i];
+            w.irq->enable();
+            IOLockLock(w.lock);
+            (void)s.hca.ethernet_channel_arm(s.eth_queues, i);
+            IOLockUnlock(w.lock);
+            if (s.handoff_lock) {
+                IOSimpleLockLock(s.handoff_lock);
+                w.tx_wake = false;
+                w.wake = w.irq;
+                IOSimpleLockUnlock(s.handoff_lock);
+            }
+        }
+    }
+    setProperty("RealMLX5EthChannelsActive", s.eth_queues.channels, 32);
+    setProperty("RealMLX5EthChannelSpare0Active", s.eth_queues.spare0);
     // Parallel preparation is a multiworker experiment: each shard owns a
     // contiguous floor(64/workers) slice of the one bounded cache, so the
     // total number of speculative results can never exceed 64.
@@ -2836,10 +4124,18 @@ void RealMLX5CX5Native::teardown_rx_worker_loops() {
     // callback is still running.
     for (unsigned i = 1; i < cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max; ++i) {
         auto &w = s.rx_worker[i];
+        // No sender wakes it from here on.
+        if (s.handoff_lock) {
+            IOSimpleLockLock(s.handoff_lock);
+            w.wake = nullptr;
+            IOSimpleLockUnlock(s.handoff_lock);
+        }
+        if (w.irq) w.irq->disable();
         if (w.source) w.source->disable();
     }
     for (unsigned i = 1; i < cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max; ++i) {
         auto &w = s.rx_worker[i];
+        if (w.irq && w.loop) w.loop->removeEventSource(w.irq);
         if (w.source && w.loop) w.loop->removeEventSource(w.source);
     }
     // All callbacks are gated. Join any poll that held a private lock, then
@@ -2860,6 +4156,10 @@ void RealMLX5CX5Native::teardown_rx_worker_loops() {
     s.rx_prepare_spec_allowed = false;
     for (unsigned i = 1; i < cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max; ++i) {
         auto &w = s.rx_worker[i];
+        if (w.irq) {
+            w.irq->release();
+            w.irq = nullptr;
+        }
         if (w.source) {
             w.source->release();
             w.source = nullptr;
@@ -3156,6 +4456,39 @@ bool RealMLX5CX5Native::signal_rx_worker(unsigned worker) {
     if (notify) w.source->interruptOccurred(nullptr, nullptr, 0);
     return notify;
 }
+// One wake's work for a receive worker: poll its queues, copy what arrived
+// and hand it to the stack, up to rx_ticket_rounds times. It stops early
+// when a poll takes nothing or when something stays staged, which is then
+// the waking thread's to deliver in order, as it always was. `source` is 0
+// for the waking thread's own share, 1 for a helper and 2 for a share the
+// waking thread took over.
+unsigned RealMLX5CX5Native::run_rx_ticket(State &s, unsigned worker, unsigned source) {
+    const unsigned rounds = s.rx_ticket_rounds;
+    const bool timing = source == 0 && s.rx_prepare_timed();
+    unsigned total = 0;
+    for (unsigned round = 0; round < rounds; ++round) {
+        if (round && __atomic_load_n(&s.rx_worker_stop, __ATOMIC_ACQUIRE)) break;
+        const uint64_t stamp = timing ? uptime_nanoseconds() : 0;
+        if (source == 0) __atomic_store_n(&s.rx_parent_polling, true, __ATOMIC_RELEASE);
+        const unsigned consumed = poll_rx_shard(s, worker, source == 2);
+        if (source == 0) __atomic_store_n(&s.rx_parent_polling, false, __ATOMIC_RELEASE);
+        if (timing) s.rx_prepare.parent_poll_ns += uptime_nanoseconds() - stamp;
+        total += consumed;
+        auto &ring = s.eth_queues.rx_shard(worker);
+        // One slice of the shared copy cache at a time, until the staging
+        // ring is empty or a pass moves nothing.
+        for (;;) {
+            const unsigned before = ring.count();
+            if (s.rx_prepare_parallel()) prepare_rx_prefix(s, worker, source);
+            deliver_rx_prefix(s, worker);
+            if (rounds == 1) break;
+            const unsigned after = ring.count();
+            if (!after || after >= before) break;
+        }
+        if (!consumed || ring.count()) break;
+    }
+    return total;
+}
 unsigned RealMLX5CX5Native::poll_rx_shard(State &s, unsigned worker, bool takeover) {
     if (!s.eth_queues.live || s.eth_queues.rx_workers < 2 || worker >= s.eth_queues.rx_workers) return 0;
     unsigned consumed = 0;
@@ -3180,13 +4513,11 @@ bool RealMLX5CX5Native::join_or_takeover_rx_worker(State &s, unsigned worker) {
     [[maybe_unused]] bool takeover = false;
     if (w.ticket && !__atomic_load_n(&s.rx_worker_stop, __ATOMIC_ACQUIRE)) {
         w.ticket = false;
-        (void)poll_rx_shard(s, worker, true);
+        (void)run_rx_ticket(s, worker, 2);
         takeover = true;
     } else {
         w.ticket = false;
     }
-    if (takeover && s.rx_prepare_parallel()) prepare_rx_prefix(s, worker, 2);
-    if (takeover) deliver_rx_prefix(s, worker);
     IOLockUnlock(w.lock);
     // Fold the helper's and the takeover's private copy time only after the
     // join; no shared counter is written from a helper thread. Modes 0/1 run
@@ -3212,27 +4543,31 @@ unsigned RealMLX5CX5Native::service_rx_worker_tickets(State &s) {
     s.rx_prepare_spec_allowed = s.rx_prepare_parallel() && !s.rx_pending && s.network.rx_prepare_admitted() &&
                                 !s.network.lro_raw_faulted() && !s.eth_queues.rx_faulted();
     uint64_t stamp = timing ? uptime_nanoseconds() : 0;
-    for (unsigned i = 1; i < s.rx_worker_count; ++i)
-        (void)signal_rx_worker(i);
+    // A helper left asleep has no ticket, so it is not joined either: its
+    // queues are looked at again at the next wave, and their completion
+    // queues stay armed like the others.
+    uint32_t woken = 0;
+    ++s.rx_waves;
+    for (unsigned i = 1; i < s.rx_worker_count; ++i) {
+        if (s.rx_worker[i].irq) continue; // a channel runs itself
+        if (s.rx_wake_pending && !s.hca.ethernet_rx_shard_pending(s.eth_queues, i, s.eth_queues.rx_workers)) {
+            ++s.rx_helper_skips;
+            continue;
+        }
+        if (signal_rx_worker(i)) ++s.rx_helper_wakes;
+        woken |= 1u << i;
+    }
     if (timing) {
         const uint64_t now = uptime_nanoseconds();
         s.rx_prepare.parent_dispatch_ns += now - stamp;
         stamp = now;
     }
-    __atomic_store_n(&s.rx_parent_polling, true, __ATOMIC_RELEASE);
-    const unsigned parent = poll_rx_shard(s, 0, false);
-    __atomic_store_n(&s.rx_parent_polling, false, __ATOMIC_RELEASE);
-    if (timing) {
-        const uint64_t now = uptime_nanoseconds();
-        s.rx_prepare.parent_poll_ns += now - stamp;
-    }
     // Shard zero is the parent's own slice and is prepared after its poll.
     // Its copy time belongs to ParentCopyNs, not to the join span below.
-    if (s.rx_prepare_parallel()) prepare_rx_prefix(s, 0, 0);
-    deliver_rx_prefix(s, 0);
-    unsigned total = parent;
+    unsigned total = run_rx_ticket(s, 0, 0);
     const uint64_t join_stamp = timing ? uptime_nanoseconds() : 0;
     for (unsigned i = 1; i < s.rx_worker_count; ++i) {
+        if (!(woken & (1u << i))) continue;
         (void)join_or_takeover_rx_worker(s, i);
         total += unsigned(s.rx_worker[i].cqes - before[i]);
     }
@@ -3254,7 +4589,7 @@ bool RealMLX5CX5Native::service_rx_queues(State &s, unsigned &consumed) {
     if (s.eth_queues.rx_workers > 1) {
         consumed = service_rx_worker_tickets(s);
         bool staged = false;
-        for (unsigned worker = 0; worker < s.eth_queues.rx_workers; ++worker)
+        for (unsigned worker = 0; worker < (s.eth_queues.channels ? 1u : s.eth_queues.rx_workers); ++worker)
             staged = staged || s.eth_queues.rx_shard(worker).count() > 0;
         return consumed > 0 || staged;
     }
@@ -3299,6 +4634,19 @@ bool RealMLX5CX5Native::service_data_path(bool from_interrupt) {
         IOLockUnlock(control_);
         return false;
     }
+    ++s.service_passes;
+    // The backstop for a channel whose interrupt was lost or refused: from
+    // the timer's passes only, wake any whose queues have something waiting.
+    // The look is unlocked and may be stale; a wake too many costs one pass.
+    if (!from_interrupt && s.eth_queues.channels)
+        for (unsigned i = 1; i < s.rx_worker_count && i <= s.eth_queues.channels; ++i) {
+            auto &w = s.rx_worker[i];
+            if (w.irq && s.hca.ethernet_rx_shard_pending(s.eth_queues, i, s.eth_queues.rx_workers)) {
+                ++w.kicks;
+                __atomic_store_n(&w.kicked, true, __ATOMIC_RELEASE);
+                w.irq->interruptOccurred(nullptr, nullptr, 0);
+            }
+        }
     if (s.service_stamp && now > s.service_stamp) {
         const uint64_t gap = now - s.service_stamp;
         if (gap > s.service_gap_max) s.service_gap_max = gap;
@@ -3314,8 +4662,12 @@ bool RealMLX5CX5Native::service_data_path(bool from_interrupt) {
     // Ethernet-lock-only. A deferred frame stays queued for the next tick.
     bool tx_deferred = false;
     unsigned initial_consumed = 0;
+    // With send workers the send queues are theirs: wake them before the
+    // receive work, not after it. The watchdog's pass still services the
+    // send queues here as well, so a lost wake costs one watchdog period.
+    const bool tx_workers = signal_tx_workers();
     const bool initial_more = service_rx_queues(s, initial_consumed);
-    (void)s.verbs.ethernet_tx_service(s.eth_queues, &tx_deferred);
+    if (!tx_workers || !from_interrupt) (void)s.verbs.ethernet_tx_service(s.eth_queues, &tx_deferred);
     uint32_t confirmed_packets = 0, confirmed_bytes = 0;
     (void)s.verbs.ethernet_try_take_confirmed(s.eth_queues, confirmed_packets, confirmed_bytes);
     // FIFO depth is sampled under its own spinlock; the age is the longest
@@ -3371,7 +4723,7 @@ bool RealMLX5CX5Native::service_data_path(bool from_interrupt) {
         unsigned step_cq = 0;
         if (live) {
             more_rx = service_rx_queues(s, step_cq);
-            (void)s.verbs.ethernet_tx_service(s.eth_queues, &deferred);
+            if (!tx_workers) (void)s.verbs.ethernet_tx_service(s.eth_queues, &deferred);
         }
         IOLockUnlock(control_);
         if (!live) break;
@@ -3442,8 +4794,11 @@ bool RealMLX5CX5Native::service_data_path(bool from_interrupt) {
                    s.eth_queues.mode == cx5_native::Hca::EthernetQueues::Mode::ip && s.network.data_path() &&
                    !s.network.lro_raw_faulted();
             if (live) {
+                // The recheck after arming: a send completion that arrived
+                // while the queues were being armed raised no event.
+                const bool woken = tx_workers && signal_tx_workers();
                 more_rx = service_rx_queues(s, step_cq);
-                more_tx = s.verbs.ethernet_tx_service(s.eth_queues, &deferred);
+                if (!woken) more_tx = s.verbs.ethernet_tx_service(s.eth_queues, &deferred);
             }
             IOLockUnlock(control_);
             if (!live) break;
@@ -3545,14 +4900,14 @@ bool RealMLX5CX5Native::service_data_path(bool from_interrupt) {
         bool ok = true;
         interrupt_mode_ = false;
         discard_pending_frame(s);
+        teardown_tx_worker_loops();
         teardown_rx_worker_loops();
         publish_queue_layout();
         s.network.data_path(false);
         ensure_tx_kick(false);
         setProperty("RealMLX5EthIP", false);
         setProperty("RealMLX5EthRxStarted", false);
-        if (interrupt_) interrupt_->disable();
-        if (interrupt2_) interrupt2_->disable();
+        ethernet_interrupts_off();
         if (s.eth_queues.mode == cx5_native::Hca::EthernetQueues::Mode::ip) {
             purge_rx_prepare(s);
             ok = s.verbs.ethernet_ip_stop(s.eth_queues);
@@ -3576,7 +4931,7 @@ bool RealMLX5CX5Native::service_data_path(bool from_interrupt) {
         setProperty("RealMLX5EthLroOffloadFault", s.network.lro_offload_faulted());
         // Guarded delivery is false after a fault whether or not the deferred
         // stop completed; the sampler keeps publishing the retained count.
-        setProperty("RealMLX5EthLroKpi", s.network.lro_delivery_available());
+        setProperty("RealMLX5EthLroKpi", s.network.lro_count_available());
         setProperty("RealMLX5EthQueuesLive", s.eth_queues.live);
         setProperty("RealMLX5EthQueuesOwned", s.eth_queues.owned);
         if (ok) {
@@ -3605,7 +4960,7 @@ bool RealMLX5CX5Native::service_data_path(bool from_interrupt) {
             setProperty("RealMLX5EthLroPeerPort", uint32_t(0), 32);
             setProperty("RealMLX5EthLroRawKpi", false);
             setProperty("RealMLX5EthLroRawGuard", false);
-            setProperty("RealMLX5EthLroKpi", s.network.lro_delivery_available());
+            setProperty("RealMLX5EthLroKpi", s.network.lro_count_available());
             // A confirmed fault withdrawal resets only a named session and
             // preserves the retained fault count. Manual behavior is unchanged.
             if (s.eth_profile != State::EtherProfile::none) profile_reset(s);
@@ -3639,6 +4994,12 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     // this asked for an audited build, so on any other the card was left to
     // Apple's Ethernet driver without a word.)
     const char *verified_build = cx5_native::verified_build_name();
+    // A virtual function made on this host for someone else (its owner name
+    // is not this driver's) is not this driver's to start, whatever its ids
+    // match.
+    if (parent)
+        if (auto *owner = OSDynamicCast(OSString, parent->getProperty("RealMLX5VfOwner")))
+            if (!owner->isEqualTo("realmlx5-vf-self")) return false;
     if (!cx5_native::supported_build() || getProperty("RealMLX5LabEnabled") != kOSBooleanTrue) {
         // Said on the card's own entry, where `ioreg` shows it: the card
         // goes to Apple's Ethernet driver, and nothing else would say why.
@@ -3653,6 +5014,18 @@ bool RealMLX5CX5Native::start(IOService *parent) {
         IOService::stop(parent);
         return false;
     }
+    // From here to the return, the teardown that a termination asks for
+    // waits (didTerminate): it deletes the state this function is using.
+    // Seen in a guest whose function was taken away and given back: the
+    // device was terminated again while the first command of this start
+    // was waiting, the state went, and the wait read freed memory.
+    stay_resident();
+    start_thread_ = current_thread();
+    __atomic_store_n(&starting_, true, __ATOMIC_RELEASE);
+    struct Started {
+        bool &flag;
+        ~Started() { __atomic_store_n(&flag, false, __ATOMIC_RELEASE); }
+    } started{starting_};
     state_ = new State{};
     fault_closed_ = false;
     if (!state_) {
@@ -3660,6 +5033,18 @@ bool RealMLX5CX5Native::start(IOService *parent) {
         return false;
     }
     auto &s = *state_;
+    // Before any queue is made: a send that leaves its payload in the
+    // stack's buffer gives the packet back through this.
+    s.hca.ethernet_tx_held_release = network_send_release;
+    // Packet pools outlive their queues, for the next ones: an MTU change
+    // and a down and up do not have to find the memory again.
+    s.hca.ethernet_pool_keep = true;
+#if REALMLX5_SEND_MAP_CACHE
+    // Disabled in ordinary builds: see REALMLX5_SEND_MAP_CACHE above.
+    send_map_start();
+#endif
+    // One for the driver, never freed: it may be running when a port stops.
+    if (!send_done_call) send_done_call = thread_call_allocate(send_done_work, nullptr);
     const char *stage = "workloop";
     // Every supported function is an ordinary macOS Ethernet service.
     uint16_t jumbo_mtu = 9000;
@@ -3674,8 +5059,142 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     // data-path failure.
     // A third vector, where granted, reports RDMA completion events and
     // nothing else; without it completion channels are refused.
-    three_vectors_ = pci->configureInterrupts(kIOInterruptTypePCIMessagedX, 3, 3) == kIOReturnSuccess;
-    if (three_vectors_ || pci->configureInterrupts(kIOInterruptTypePCIMessagedX, 2, 2) == kIOReturnSuccess) {
+    // More than three, where the platform grants them, are for receive
+    // channels: one each.
+    {
+#if REALMLX5_SRIOV
+        // The platform's vectors can be a pool per port of the host, shared
+        // by every function behind it and not returned while a driver holds
+        // them: Apple's controller reads its size from the "#msi-vectors"
+        // property of the port (32 behind a Thunderbolt port of the Macs
+        // seen). Where a port above this function says so, a physical
+        // function takes its share of what the planned virtual functions
+        // (RealMLX5SriovVfs, each RealMLX5SriovVfVectors) leave; where none
+        // does, nothing is held back. RealMLX5SriovPfVectors, when not
+        // zero, is used instead of the sum.
+        // These three can be changed without a new build: `realmlx5 set
+        // --boot` keeps a value in the machine's non-volatile variables
+        // under the setting's own name, and one found there at start takes
+        // the place of the personality's. They are read once, here, because
+        // vectors are asked for once.
+        if (IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+            unsigned kept = 0;
+            static const char *const names[] = {"RealMLX5SriovVfs", "RealMLX5SriovVfVectors", "RealMLX5SriovPfVectors"};
+            for (const char *name : names) {
+                OSObject *found = options->copyProperty(name);
+                const char *digits = nullptr;
+                size_t length = 0;
+                if (auto *data = OSDynamicCast(OSData, found)) {
+                    digits = static_cast<const char *>(data->getBytesNoCopy());
+                    length = data->getLength();
+                } else if (auto *string = OSDynamicCast(OSString, found)) {
+                    digits = string->getCStringNoCopy();
+                    length = string->getLength();
+                }
+                UInt32 value = 0;
+                size_t used = 0;
+                while (digits && used < length && used < 4 && digits[used] >= '0' && digits[used] <= '9')
+                    value = value * 10 + UInt32(digits[used++] - '0');
+                // Digits only, to the end (a C string's own end allowed).
+                if (used && (used == length || !digits[used])) {
+                    setProperty(name, value, 32);
+                    ++kept;
+                }
+                OSSafeReleaseNULL(found);
+            }
+            setProperty("RealMLX5BootSettings", kept, 32);
+            // The virtual functions to make each time the driver starts on
+            // the card's first port (`realmlx5 set --boot
+            // RealMLX5SriovAtStart "6 kext"`): the arguments of `realmlx5
+            // sriov create`. They are made once the port is up, by the
+            // command's own path, and root changes them afterwards with the
+            // command as before. A text that is not such arguments makes
+            // none and is said so; the port starts either way.
+            if (OSObject *found = options->copyProperty("RealMLX5SriovAtStart")) {
+                const char *text = nullptr;
+                size_t length = 0;
+                if (auto *data = OSDynamicCast(OSData, found)) {
+                    text = static_cast<const char *>(data->getBytesNoCopy());
+                    length = data->getLength();
+                } else if (auto *string = OSDynamicCast(OSString, found)) {
+                    text = string->getCStringNoCopy();
+                    length = string->getLength();
+                }
+                uint64_t command = 0;
+                if (text && length && length < 64 && realmlx5_sriov_at_start(text, length, &command)) {
+                    at_start_command_ = command;
+                    char copy[64] = "";
+                    memcpy(copy, text, length);
+                    setProperty("RealMLX5SriovAtStart", copy);
+                } else {
+                    setProperty("RealMLX5SriovAtStart", "not understood: none made");
+                }
+                found->release();
+            }
+            options->release();
+        }
+        const auto setting = [this](const char *name, UInt32 otherwise) {
+            auto *number = OSDynamicCast(OSNumber, getProperty(name));
+            return number ? number->unsigned32BitValue() : otherwise;
+        };
+        const bool virtual_function = cx5::pci_device_virtual(uint16_t(cx5_native::Transport::identity(pci) >> 16));
+        const UInt32 ceiling = 3 + cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max - 1;
+        UInt32 pool = 0;
+        for (IORegistryEntry *above = pci->getParentEntry(gIOServicePlane); above && !pool;
+             above = above->getParentEntry(gIOServicePlane)) {
+            auto *data = OSDynamicCast(OSData, above->getProperty("#msi-vectors"));
+            if (data && data->getLength() >= 4) memcpy(&pool, data->getBytesNoCopy(), 4);
+        }
+        const UInt32 vf_vectors = setting("RealMLX5SriovVfVectors", 3);
+        UInt32 most = vf_vectors;
+        if (!virtual_function) {
+            most = setting("RealMLX5SriovPfVectors", 0);
+            // A card of two ports is two functions drawing on the pool.
+            if (!most)
+                most = cx5::sriov_vector_share(pool, (pci->configRead8(0x0e) & 0x80) ? 2 : 1,
+                                               setting("RealMLX5SriovVfs", 0), vf_vectors, ceiling);
+        }
+        // A virtual function made on this host is told how many by the
+        // function that made it, which knows what the pool has left.
+        // Told none (0xff), it asks for none: commands and events are
+        // polled for, the system's Ethernet does not start, and what uses
+        // its queues from a process polls them (DPDK). It costs the pool
+        // nothing.
+        bool none = false;
+        if (virtual_function)
+            if (auto *told = OSDynamicCast(OSNumber, pci->getProperty("RealMLX5VfVectors"))) {
+                most = told->unsigned32BitValue();
+                none = told->unsigned32BitValue() == 0xff;
+            }
+        no_vectors_ = none;
+        // Two is the least that carries Ethernet (one for commands and
+        // events, one for the system's traffic); the third is RDMA's
+        // completions, which are polled for without it. A virtual function
+        // may be given two; a physical function asks for three at least.
+        const UInt32 least = virtual_function ? 2 : 3;
+        most = most < least ? least : most > ceiling ? ceiling : most;
+        setProperty("RealMLX5SriovLayoutRead", realmlx5_pci_private::layout_known());
+        setProperty("RealMLX5SriovVectorPool", pool, 32);
+        setProperty("RealMLX5SriovVectorsAsked", most, 32);
+#else
+        const UInt32 most = 3 + cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max - 1;
+#endif
+        if (most < 3 || no_vectors_) {
+            // Two asked for: taken below, as when three are not to be had.
+        } else if (messaged_interrupts(pci, 3, most) == kIOReturnSuccess) {
+            three_vectors_ = true;
+            int type = 0;
+            unsigned granted = 0;
+            while (granted < most && pci->getInterruptType(int(granted), &type) == kIOReturnSuccess)
+                ++granted;
+            channel_vectors_ = granted > 3 ? granted - 3 : 0;
+        } else
+            three_vectors_ = messaged_interrupts(pci, 3, 3) == kIOReturnSuccess;
+    }
+    setProperty("RealMLX5EthChannelVectors", channel_vectors_, 32);
+    if (no_vectors_) {
+        setProperty("RealMLX5EthNoVectors", true);
+    } else if (three_vectors_ || messaged_interrupts(pci, 2, 2) == kIOReturnSuccess) {
         interrupt_ = IOInterruptEventSource::interruptEventSource(this, interrupt_action, pci, 0);
         if (interrupt_ && workloop_->addEventSource(interrupt_)) {
             workloop_->removeEventSource(interrupt_);
@@ -3690,13 +5209,28 @@ bool RealMLX5CX5Native::start(IOService *parent) {
                 interrupt2_ = nullptr;
             }
         }
-    } else if (pci->configureInterrupts(kIOInterruptTypePCIMessagedX, 1, 1) == kIOReturnSuccess) {
+    } else if (messaged_interrupts(pci, 1, 1) == kIOReturnSuccess) {
         interrupt_ = IOInterruptEventSource::interruptEventSource(this, interrupt_action, pci, 0);
         if (interrupt_ && workloop_->addEventSource(interrupt_)) {
             workloop_->removeEventSource(interrupt_);
             interrupt_->release();
             interrupt_ = nullptr;
         }
+    }
+    // One interrupt is all there is, however it was asked for (Apple's
+    // virtual machine gives a passed-through function one MSI message, and
+    // grants a request for two with one). Both of Ethernet's event queues are
+    // then put on the card's vector 0, and the one interrupt serves them: the
+    // two vectors run the same service pass anyway. The second source stays,
+    // with nothing behind it, for the code that enables and disables the pair.
+    if (interrupt_ && !interrupt2_) {
+        interrupt2_ = IOInterruptEventSource::interruptEventSource(this, interrupt_action);
+        if (interrupt2_ && workloop_->addEventSource(interrupt2_)) {
+            workloop_->removeEventSource(interrupt2_);
+            interrupt2_->release();
+            interrupt2_ = nullptr;
+        }
+        one_vector_ = interrupt2_ != nullptr;
     }
     if (three_vectors_ && interrupt_ && interrupt2_) {
         interrupt3_ = IOInterruptEventSource::interruptEventSource(this, completion_action, pci, 2);
@@ -3706,9 +5240,15 @@ bool RealMLX5CX5Native::start(IOService *parent) {
             interrupt3_ = nullptr;
         }
     }
-    s.hca.completion_vector = interrupt3_ ? 2 : 0xff;
+    // RDMA's completion events have a vector of their own where there are
+    // three. With one interrupt or two their queue goes on vector 0 beside
+    // Ethernet's first, and interrupt_action serves both; otherwise a
+    // process could not wait on a completion channel and would have to poll.
+    completion_shared_ = !interrupt3_ && interrupt_ != nullptr;
+    s.hca.completion_vector = interrupt3_ ? 2 : completion_shared_ ? 0 : 0xff;
     setProperty("RealMLX5EthMSIX", interrupt_ != nullptr);
-    setProperty("RealMLX5EthMSIXVectors", interrupt2_ ? 2 : interrupt_ ? 1 : 0, 32);
+    setProperty("RealMLX5EthMSIXVectors", one_vector_ ? 1 : interrupt2_ ? 2 : interrupt_ ? 1 : 0, 32);
+    setProperty("RealMLX5EthOneVector", one_vector_);
     timer_attached_ = true;
     stage = "hca-start";
     // Userspace queues are an explicit lab option: the firmware must grant
@@ -3733,7 +5273,25 @@ bool RealMLX5CX5Native::start(IOService *parent) {
         const int asked = __atomic_load_n(&paging_asked, __ATOMIC_RELAXED);
         s.hca.paging_requested = asked < 0 ? getProperty("RealMLX5OnDemandPaging") == kOSBooleanTrue : asked != 0;
     }
-    if (!s.hca.attach_and_start(pci, this)) goto failure;
+    {
+        // Virtual functions of one card start one at a time. Seen with
+        // three started together: the first one's first command was never
+        // answered (the card did not even ask the physical function for
+        // that function's pages), though alone it starts.
+        static volatile UInt32 virtual_starting = 0;
+        const bool one_at_a_time = cx5::pci_device_virtual(uint16_t(cx5_native::Transport::identity(pci) >> 16));
+        // One made on this host by this driver's physical function is
+        // marked by it once its memory is on and settled; until then its
+        // first command can be lost. Ten seconds, then it is tried anyway.
+        if (one_at_a_time && pci->getProperty("RealMLX5VfOwner"))
+            for (unsigned waited = 0; waited < 1000 && !pci->getProperty("RealMLX5VfMemoryOn"); ++waited)
+                IOSleep(10);
+        while (one_at_a_time && !OSCompareAndSwap(0, 1, &virtual_starting))
+            IOSleep(10);
+        const bool started = s.hca.attach_and_start(pci, this);
+        if (one_at_a_time) (void)OSCompareAndSwap(1, 0, &virtual_starting);
+        if (!started) goto failure;
+    }
     setProperty("RealMLX5MaxPayloadRequested", s.hca.max_payload_requested, 32);
     s.wire_credit_enabled = getProperty("RealMLX5WireCredit") == kOSBooleanTrue;
     s.hca.user_steering_allowed = getProperty("RealMLX5UserSteering") == kOSBooleanTrue;
@@ -3745,14 +5303,28 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     // What firmware says it can do, as it reports it: for deciding what a
     // process may later be offered. Read once; trailing zeros are dropped.
     {
+        // The embedded switch's two pages are read only by a function that
+        // is its manager, as Linux reads them (general page, eswitch_manager):
+        // any other function is refused them.
         static const struct {
             unsigned type;
             const char *name;
-        } pages[] = {{0, "RealMLX5CapGeneral"},     {1, "RealMLX5CapEthernet"},       {7, "RealMLX5CapFlowTable"},
-                     {0x20, "RealMLX5CapGeneral2"}, {0xf, "RealMLX5CapDeviceMemory"}, {2, "RealMLX5CapOdp"}};
+            bool manager;
+        } pages[] = {{0, "RealMLX5CapGeneral", false},
+                     {1, "RealMLX5CapEthernet", false},
+                     {7, "RealMLX5CapFlowTable", false},
+                     {0x20, "RealMLX5CapGeneral2", false},
+                     {0xf, "RealMLX5CapDeviceMemory", false},
+                     {2, "RealMLX5CapOdp", false},
+                     {REALMLX5_CAP_ESWITCH_FLOW_TABLE, "RealMLX5CapEswitchFlowTable", true},
+                     {REALMLX5_CAP_ESWITCH, "RealMLX5CapEswitch", true},
+                     {REALMLX5_CAP_QOS, "RealMLX5CapQos", true}};
         uint8_t *page = static_cast<uint8_t *>(IOMallocData(4096));
+        bool manager = false;
         for (const auto &entry : pages) {
+            if (entry.manager && !manager) continue;
             if (!page || !s.hca.capability_page(entry.type, page)) continue;
+            if (!entry.type) manager = realmlx5_field(page, 4096, 0x1a7, 1) != 0;
             unsigned bytes = 4096;
             while (bytes && !page[bytes - 1])
                 --bytes;
@@ -3774,6 +5346,49 @@ bool RealMLX5CX5Native::start(IOService *parent) {
         }
         if (page) IOFreeData(page, 4096);
     }
+    // Virtual functions: what PCI configuration space says of them, read
+    // and shown for `realmlx5 sriov`. Nothing is written: none is enabled
+    // here, and no firmware command for them is issued.
+    {
+        setProperty(
+            "RealMLX5PciRoutingId",
+            uint32_t(pci->getBusNumber()) << 8 | uint32_t(pci->getDeviceNumber()) << 3 | pci->getFunctionNumber(), 32);
+        const uint16_t at = realmlx5_sriov_pci_find(
+            [](void *context, uint16_t offset, uint32_t *word) -> int {
+                auto *device = static_cast<IOPCIDevice *>(context);
+                if (device->isInactive()) return 0;
+                *word = device->extendedConfigRead32(offset);
+                return 1;
+            },
+            pci);
+        if (at) {
+            // As configuration space holds it: little-endian words.
+            uint8_t raw[REALMLX5_SRIOV_PCI_BYTES];
+            for (unsigned i = 0; i < REALMLX5_SRIOV_PCI_BYTES; i += 4) {
+                const uint32_t word = pci->extendedConfigRead32(at + i);
+                raw[i] = uint8_t(word);
+                raw[i + 1] = uint8_t(word >> 8);
+                raw[i + 2] = uint8_t(word >> 16);
+                raw[i + 3] = uint8_t(word >> 24);
+            }
+            if (OSData *data = OSData::withBytes(raw, sizeof(raw))) {
+                setProperty("RealMLX5SriovCapability", data);
+                data->release();
+            }
+            setProperty("RealMLX5SriovCapabilityOffset", at, 32);
+        }
+        // The bridge the card is below decides which routing ids reach it:
+        // without ARI forwarding there, only device 0's eight functions.
+        // Device Capabilities 2 and Device Control 2, bit 5 of each.
+        IOService *above = pci->getProvider();
+        if (auto *bridge = OSDynamicCast(IOPCIDevice, above ? above->getProvider() : nullptr)) {
+            UInt8 express = 0;
+            if (bridge->findPCICapability(0x10, &express) && express >= 0x40 && express <= 0xd4) {
+                setProperty("RealMLX5BridgeAriSupported", (bridge->configRead32(express + 0x24) & 0x20) != 0);
+                setProperty("RealMLX5BridgeAriEnabled", (bridge->configRead16(express + 0x28) & 0x20) != 0);
+            }
+        }
+    }
     // Aggregating the card's two ports is a lab option, off by default:
     // without it no aggregate command is ever sent and no send queue is
     // told a port. The send queues are made later, with the first stage.
@@ -3787,11 +5402,31 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     // An interrupt source is registered by addEventSource but delivers
     // nothing until it is enabled.
     if (interrupt3_ && s.hca.completion_events) interrupt3_->enable();
+    if (completion_shared_ && s.hca.completion_events) interrupt_->enable();
+    setProperty("RealMLX5CompletionShared", completion_shared_ && s.hca.completion_events);
+    // A virtual machine that passes this function through can ring another
+    // one by raising this function's interrupt (VFIO's doorbell between
+    // machines). Its IOMMU driver, VFIOGuestIommu, takes the ring from here
+    // by a named call; one that does not know the call says so the first
+    // time and is not asked again. On a Mac there is no such driver. The
+    // interrupt then stays on while Ethernet takes none, as for RDMA's.
+    if (interrupt_ && !ring_to_) {
+        if (OSDictionary *matching = IOService::serviceMatching("VFIOGuestIommu")) {
+            ring_to_ = IOService::copyMatchingService(matching);
+            matching->release();
+        }
+        if (ring_to_ && !ring_name_) ring_name_ = OSSymbol::withCString("VFIOGuestXvmKick");
+        ring_live_ =
+            ring_to_ && ring_name_ &&
+            ring_to_->callPlatformFunction(ring_name_, false, nullptr, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+        if (ring_live_) interrupt_->enable();
+    }
+    setProperty("RealMLX5GuestRing", ring_live_);
     setProperty("RealMLX5EthUARPartition", s.hca.ethernet_uar_partitioned());
     // Whether this kernel exposes the LRO segment-count KPI at all.
     // Guarded delivery activation, not kernel capability: false until a
     // verified raw request is made.
-    setProperty("RealMLX5EthLroKpi", s.network.lro_delivery_available());
+    setProperty("RealMLX5EthLroKpi", s.network.lro_count_available());
     // No raw lookup while the mode is disabled; the guard runs only when
     // RealMLX5EthLroRawKpi asks for it. The one-shot test is off-stage and
     // defaults off; the fault indication is absent until a fault occurs.
@@ -3829,10 +5464,31 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     // the one the driver was written against (apple_build_ids.h). It runs
     // on any macOS 27 build either way.
     setProperty("RealMLX5BuildAudited", cx5_native::audited_build());
+    // A debug build carries the test settings, the raw command to the card
+    // and the timing and trace readouts; a production build has none of them.
+    setProperty("RealMLX5DebugBuild", REALMLX5_DEBUG ? kOSBooleanTrue : kOSBooleanFalse);
+    // The version `realmlx5 version` compares its own with.
+    setProperty("RealMLX5Version", REALMLX5_VERSION);
     setProperty("RealMLX5BlueFlameCapable", s.hca.blueflame_capable);
     setProperty("RealMLX5BlueFlameEnabled", s.hca.blueflame_enabled);
     setProperty("RealMLX5BlueFlameBufferBytes", s.hca.blueflame_buffer_bytes, 32);
     setProperty("RealMLX5BlueFlameMapOptions", s.hca.transport.blueflame_map_options(), 32);
+    if (cx5::pci_device_virtual(s.hca.transport.device_id()))
+        setProperty("RealMLX5VfInterruptEntriesWritten", vf_interrupt_table(pci, s.hca.transport), 32);
+    // The card's name, where the system gave the device none: System
+    // Information otherwise lists it as "ethernet".
+    if (const char *name = cx5::pci_device_name(s.hca.transport.device_id()); name && !pci->getProperty("model"))
+        pci->setProperty("model", const_cast<char *>(name), unsigned(strlen(name) + 1));
+    // In a virtual machine nothing has a slot, and System Information lists
+    // under PCI only what has: the function is given one, by its place on
+    // the machine's bus, as an enclosure's card has "Thunderbolt@3,0,1".
+    if (cx5_native::Transport::identity(pci) != 0 && pci->configRead16(kIOPCIConfigVendorID) == cx5::pci_guest_vendor &&
+        !pci->getProperty("AAPL,slot-name")) {
+        char slot[40];
+        snprintf(slot, sizeof slot, "Virtual Machine@%u,%u,%u", pci->getBusNumber(), pci->getDeviceNumber(),
+                 pci->getFunctionNumber());
+        pci->setProperty("AAPL,slot-name", slot, unsigned(strlen(slot) + 1));
+    }
     stage = "jumbo-mtu";
     if (s.hca.max_ethernet_mtu < jumbo_mtu) jumbo_mtu = s.hca.max_ethernet_mtu;
     if (!s.hca.configure_ethernet_mtu(jumbo_mtu)) goto failure;
@@ -3845,7 +5501,8 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     s.eth_system_owned = true;
     setProperty("RealMLX5EthernetMode", "system");
     setProperty("RealMLX5SystemEthernetState", "configured");
-    s.network.bind({this, network_transmit, network_service, network_multicast, network_live});
+    s.network.bind({this, network_transmit, network_service, network_multicast, network_live, network_send_address,
+                    network_send_map, network_send_forget});
     setProperty("RealMLX5Transport", "hardware RoCE v2; polled RC; static IPv6 neighbours");
     // The Ethernet path starts logically off and can only be admitted one
     // proven stage at a time.
@@ -3902,6 +5559,45 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     setProperty("RealMLX5EthRxLastStopDropped", uint32_t(0), 32);
     if (control_) IOLockUnlock(control_);
     setProperty("RealMLX5EthTssQueuesMax", cx5_native::Hca::EthernetQueues::ethernet_tx_queues_max, 32);
+    // On unless turned off: each send queue serviced on its own, the sending
+    // thread posting to it directly.
+    s.verbs.ethernet_tx_lanes_request(true);
+    s.verbs.ethernet_tx_handoff(tx_handoff, this);
+    setProperty("RealMLX5EthTxDirect", uint64_t(1), 32);
+    // On unless turned off: a sender whose queue is free copies its frame
+    // once, straight into the card's buffer; one whose queue has no room
+    // stays up to 5 milliseconds making some before the frame is refused.
+    s.verbs.ethernet_tx_single_copy(true);
+    s.verbs.ethernet_tx_poll_set(5000);
+    setProperty("RealMLX5EthTxSingleCopy", uint64_t(1), 32);
+    setProperty("RealMLX5EthRxOwnInput", uint64_t(0), 32);
+    setProperty("RealMLX5EthTxFlowSpread", uint64_t(0), 32);
+    setProperty("RealMLX5EthTxSlotReuse", uint64_t(1), 32);
+    // Decided by whether the system has an IOMMU for the card. With none
+    // the card reads the stack's pages at their physical address: on, 18
+    // to 42 percent faster on the ConnectX-7 in a virtual machine. Behind
+    // one each page must be mapped for the send and unmapped after it,
+    // which costs far more than the copy it saves (ConnectX-5 Ex,
+    // 2026-12-28: 4.7 Gbit/s against 52 with 8 streams): off, and it can
+    // be turned on to measure.
+    s.verbs.ethernet_tx_no_copy(!s.hca.transport.mapper());
+    setProperty("RealMLX5EthTxNoCopy", uint64_t(s.hca.transport.mapper() ? 0 : 1), 32);
+    setProperty("RealMLX5EthRxLoanMinBytes", uint64_t(s.rx_loan_min), 32);
+    setProperty("RealMLX5EthTxNoCopyMapMegabytes", uint64_t(s.send_map_megabytes), 32);
+    setProperty("RealMLX5EthTxNoCopyPieces", uint64_t(cx5::ethernet_gather_pieces_now), 32);
+    setProperty("RealMLX5EthTxNoCopySingleMin", uint64_t(cx5::ethernet_gather_single_now), 32);
+    setProperty("RealMLX5EthTxFullQuiet", uint64_t(0), 32);
+    setProperty("RealMLX5EthTxPollMicroseconds", uint64_t(5000), 32);
+    // On unless turned off: each receive worker beyond the first takes its
+    // own interrupts on its own thread, and its send queues' completions.
+    // With too few vectors granted for the workers, the queues are made
+    // without channels.
+    s.hca.ethernet_channel_vectors = channel_vectors_;
+    s.hca.ethernet_channel_tx = true;
+    setProperty("RealMLX5EthChannels", uint64_t(1), 32);
+    setProperty("RealMLX5EthTxWorkers", uint64_t(0), 32);
+    setProperty("RealMLX5EthTxWorkersMax", State::tx_workers_max, 32);
+    setProperty("RealMLX5EthTxWaitMicroseconds", uint64_t(0), 32);
     setProperty("RealMLX5EthRssQueuesActive", uint32_t(0), 32);
     setProperty("RealMLX5EthTssQueuesActive", uint32_t(0), 32);
     setProperty("RealMLX5EthRqtEntries", uint32_t(0), 32);
@@ -3934,12 +5630,29 @@ bool RealMLX5CX5Native::start(IOService *parent) {
     if (publish_timer_) publish_timer_->setTimeoutMS(1);
     s.system_controller->publishInterface();
     IOLog("realmlx5 native: registered managed-en(deferred), physical/GID port %s\n", s.active ? "active" : "down");
+    // The virtual functions of the setting RealMLX5SriovAtStart, on the
+    // card's first port only and not on a virtual function: after start has
+    // returned, on a thread of their own.
+    if (at_start_command_ && !pci->getFunctionNumber() && getProperty("RealMLX5SriovCapabilityOffset") &&
+        !cx5::pci_device_virtual(uint16_t(cx5_native::Transport::identity(pci) >> 16))) {
+        if (auto call = thread_call_allocate(at_start_call, this)) {
+            retain();
+            thread_call_enter1(call, call);
+        }
+    }
     return true;
 failure:
     // The provider outlives a failed driver instance, preserving the actual
     // startup result even when IOLog is not retained in the kernel log.
     parent->setProperty("RealMLX5NativeStartStage", stage);
     parent->setProperty("RealMLX5NativeStartError", uint32_t(s.hca.startup_error), 32);
+    // The first failure on this device is kept apart: a later attempt on the
+    // same device can fail for what the first left behind.
+    if (!parent->getProperty("RealMLX5NativeFirstStartStage")) {
+        parent->setProperty("RealMLX5NativeFirstStartStage", stage);
+        parent->setProperty("RealMLX5NativeFirstStartError", uint32_t(s.hca.startup_error), 32);
+        parent->setProperty("RealMLX5NativeFirstStartOpcode", s.hca.transport.last.opcode, 16);
+    }
     // Step 1=query, 2=page-count validation, 3=allocation/mapping,
     // 4=MANAGE_PAGES; zero means the page path completed or was not entered.
     parent->setProperty("RealMLX5NativePagePhase", s.hca.startup_page_phase, 16);
@@ -3954,6 +5667,11 @@ failure:
           s.hca.transport.last.syndrome);
     cancel_poll();
     if (!cleanup()) retain_failed_state();
+    // Whatever becomes of this instance, its interrupt sources go now: one
+    // that is kept (above) is never freed, and a source left on the device
+    // makes the kernel panic when the device is matched again and the next
+    // start registers the same interrupt.
+    release_interrupts();
     IOService::stop(parent);
     return false;
 }
@@ -4011,8 +5729,8 @@ void RealMLX5CX5Native::publish_profile_selection(const State &s) {
     setProperty("RealMLX5EthLroPeerPort", uint32_t(s.eth_lro_flow.peer_port), 32);
     const bool raw = s.network.lro_delivery_available();
     setProperty("RealMLX5EthLroRawKpi", raw);
-    setProperty("RealMLX5EthLroRawGuard", raw);
-    setProperty("RealMLX5EthLroKpi", raw);
+    setProperty("RealMLX5EthLroRawGuard", raw && !s.network.lro_passthrough());
+    setProperty("RealMLX5EthLroKpi", s.network.lro_count_available());
     setProperty("RealMLX5EthLroRawFaults", s.network.lro_raw_faults(), 64);
     setProperty("RealMLX5EthLroRawFault", false);
 }
@@ -4021,12 +5739,15 @@ bool RealMLX5CX5Native::profile_pristine(const State &s) const {
     // A selector already at its profile target is not a conflict; an
     // arbitrary/diagnostic/faulted selector set is. Raw must still be off so
     // the profile's single lro_raw_request(true) is the first arm.
-    const bool rss_ok = (s.eth_rss_queues == 2 && !s.eth_rss_custom) || (s.eth_rss_queues == 8 && s.eth_rss_custom);
-    const bool tss_ok = (s.eth_tss_queues == 2 && !s.eth_tss_custom) || (s.eth_tss_queues == 8 && s.eth_tss_custom);
+    using cx5_native::Hca;
+    const bool rss_ok = (s.eth_rss_queues == 2 && !s.eth_rss_custom) ||
+                        (Hca::ethernet_profile_size(s.eth_rss_queues) && s.eth_rss_custom);
+    const bool tss_ok = (s.eth_tss_queues == 2 && !s.eth_tss_custom) ||
+                        (Hca::ethernet_profile_size(s.eth_tss_queues) && s.eth_tss_custom);
     return s.eth_profile == State::EtherProfile::none && s.eth_stage == cx5::EthernetStage::off &&
            !s.eth_queues.owned && !s.eth_queues.live && !s.eth_steering.owned && !s.eth_steering.live &&
            !s.eth_probed && !s.lro_withdraw_failed && rss_ok && tss_ok && s.eth_rss && s.eth_tss &&
-           (s.eth_rx_workers == 1 || s.eth_rx_workers == 8) &&
+           (s.eth_rx_workers == 1 || Hca::ethernet_profile_size(s.eth_rx_workers)) &&
            (s.eth_rx_prepare_mode == 0 || s.eth_rx_prepare_mode == 2) && !s.eth_lro && !s.eth_lro_general &&
            !s.eth_lro_software && !s.eth_lro_experimental && s.eth_lro_flow.empty() && !s.eth_lro_test_fault_once &&
            !s.network.lro_raw_faulted() && !s.network.lro_delivery_available() && s.network.lro_raw_faults() == 0 &&
@@ -4034,11 +5755,12 @@ bool RealMLX5CX5Native::profile_pristine(const State &s) const {
 }
 
 bool RealMLX5CX5Native::profile_exact(const State &s) const {
-    return s.eth_rss_queues == 8 && s.eth_tss_queues == 8 && s.eth_rss_custom && s.eth_tss_custom && s.eth_rss &&
-           s.eth_tss && s.eth_rx_workers == 8 && s.eth_rx_prepare_mode == 2 && s.eth_ipv6 && s.eth_lro &&
-           s.eth_lro_general && s.eth_lro_software && !s.eth_lro_experimental && s.eth_lro_flow.empty() &&
-           !s.eth_lro_test_fault_once && !s.lro_withdraw_failed && !s.network.lro_raw_faulted() &&
-           s.network.lro_delivery_available() && !s.network.lro_offload_faulted();
+    const unsigned size = s.eth_profile_size;
+    return cx5_native::Hca::ethernet_profile_size(size) && s.eth_rss_queues == size && s.eth_tss_queues == size &&
+           s.eth_rss_custom && s.eth_tss_custom && s.eth_rss && s.eth_tss && s.eth_rx_workers == size &&
+           s.eth_rx_prepare_mode == 2 && s.eth_ipv6 && s.eth_lro && s.eth_lro_general && s.eth_lro_software &&
+           !s.eth_lro_experimental && s.eth_lro_flow.empty() && !s.eth_lro_test_fault_once && !s.lro_withdraw_failed &&
+           !s.network.lro_raw_faulted() && s.network.lro_delivery_available() && !s.network.lro_offload_faulted();
 }
 
 IOReturn RealMLX5CX5Native::profile_live_status(State &s, bool &active, bool &gid_live) {
@@ -4125,6 +5847,14 @@ IOReturn RealMLX5CX5Native::profile_stage_check(State &s, bool ip_stage) {
 // profile requires; kIOReturnAborted when the interface going down
 // overtook the activation.
 IOReturn RealMLX5CX5Native::profile_activation_check(State &s) {
+    // Which check refused, counted from the top of this function (100: the
+    // live status), for RealMLX5EthernetActivationStep.
+    auto fail = [&](uint32_t step) {
+        s.activation_step = step;
+        setProperty("RealMLX5EthernetActivationStep", step, 32);
+        return kIOReturnUnsupported;
+    };
+    s.activation_step = 0;
     // disable() advances the UP watermark before closing data_path. It
     // does not clear the attachment or the publisher's managed admin bit.
     // Only that exact loss of admission can be a cancellation. Still check
@@ -4134,37 +5864,41 @@ IOReturn RealMLX5CX5Native::profile_activation_check(State &s) {
                !s.network.data_path() && s.system_controller->adminState() != s.system_last_intent &&
                !s.system_controller->callbacksClosed() && !s.mtu_gate.closed();
     };
-    if (!s.network.rx_prepare_admitted() && !superseded()) return kIOReturnUnsupported;
-    if (!profile_exact(s)) return kIOReturnUnsupported;
-    if (s.eth_queues.mode != cx5_native::Hca::EthernetQueues::Mode::ip || !s.eth_queues.live)
-        return kIOReturnUnsupported;
-    if (!s.eth_queues.eq_live[0] || !s.eth_queues.eq_live[1]) return kIOReturnUnsupported;
-    if (s.hca.transport.quarantined || !s.hca.transport.ready()) return kIOReturnUnsupported;
+    if (!s.network.rx_prepare_admitted() && !superseded()) return fail(1);
+    if (!profile_exact(s)) return fail(2);
+    if (s.eth_queues.mode != cx5_native::Hca::EthernetQueues::Mode::ip || !s.eth_queues.live) return fail(3);
+    if (!s.eth_queues.eq_live[0] || !s.eth_queues.eq_live[1]) return fail(4);
+    if (s.hca.transport.quarantined || !s.hca.transport.ready()) return fail(5);
     if (!interrupt_ || !interrupt2_ || !interrupt_mode_ || !arm_ready(s) || !s.hca.ethernet_uar_partitioned())
-        return kIOReturnUnsupported;
-    if (s.eth_system_owned && s.network.multicast_dirty() && !s.network.multicast_reconcile())
-        return kIOReturnUnsupported;
-    if (!s.network.multicast_reconciled()) return kIOReturnUnsupported;
-    if (!__atomic_load_n(&tx_kick_armed_, __ATOMIC_ACQUIRE)) return kIOReturnUnsupported;
-    if (!s.eth_steering.owned || !s.eth_steering.live) return kIOReturnUnsupported;
+        return fail(6);
+    if (s.eth_system_owned && s.network.multicast_dirty() && !s.network.multicast_reconcile()) return fail(7);
+    if (!s.network.multicast_reconciled()) return fail(8);
+    if (!__atomic_load_n(&tx_kick_armed_, __ATOMIC_ACQUIRE)) return fail(9);
+    if (!s.eth_steering.owned || !s.eth_steering.live) return fail(10);
     if ((!s.network.data_path() && !superseded()) || !s.network.lro_advertised() || s.network.lro_offload_faulted())
-        return kIOReturnUnsupported;
-    if (!s.eth_queues.rss || !s.eth_queues.tss || s.eth_queues.rx_count != 8 || s.eth_queues.tx_count != 8 ||
-        s.eth_queues.rx_workers != 8 || s.rx_worker_count != 8)
-        return kIOReturnUnsupported;
-    if (s.eth_rx_prepare_mode != 2 || !s.eth_ipv6) return kIOReturnUnsupported;
+        return fail(11);
+    if (!s.eth_queues.rss || !s.eth_queues.tss || s.eth_queues.rx_count != s.eth_profile_size ||
+        s.eth_queues.tx_count != s.eth_profile_size || s.eth_queues.rx_workers != s.eth_profile_size ||
+        s.rx_worker_count != s.eth_profile_size)
+        return fail(12);
+    if (s.eth_rx_prepare_mode != 2 || !s.eth_ipv6) return fail(13);
     if (!profile_mtu_matches(s, true) ||
         (s.eth_system_owned ? !s.network.managedActiveMask(0, 0, s.hca.ethernet_mtu)
                             : (s.network.actual_offloads() & profile_offload_mask) != profile_offload_mask))
-        return kIOReturnUnsupported;
+        return fail(14);
     bool active = false, gid_live = false;
     const IOReturn status = profile_live_status(s, active, gid_live);
-    if (status != kIOReturnSuccess) return status;
-    if (!active || !gid_live) return kIOReturnUnsupported;
+    if (status != kIOReturnSuccess) {
+        s.activation_step = 100;
+        setProperty("RealMLX5EthernetActivationStep", s.activation_step, 32);
+        return status;
+    }
+    if (!active || !gid_live) return fail(15);
     if (superseded()) {
         s.system_activation_cancelled = true;
         return kIOReturnAborted;
     }
+    setProperty("RealMLX5EthernetActivationStep", uint32_t(0), 32);
     return kIOReturnSuccess;
 }
 
@@ -4177,7 +5911,7 @@ bool RealMLX5CX5Native::profile_live(State &s, bool tx_ok, bool tx_fault, unsign
     // later callback (or activation) reconciles it. Keep this packet-loop
     // check status-only; reconciliation runs on the publisher/activation.
     if (!s.network.multicast_reconciled()) return false;
-    if (!tx_ok || tx_fault || tx_count != 8) return false;
+    if (!tx_ok || tx_fault || tx_count != s.eth_profile_size) return false;
     if (!interrupt_ || !interrupt2_ || !interrupt_mode_ || !arm_ready(s) ||
         !__atomic_load_n(&tx_kick_armed_, __ATOMIC_ACQUIRE))
         return false;
@@ -4188,8 +5922,9 @@ bool RealMLX5CX5Native::profile_live(State &s, bool tx_ok, bool tx_fault, unsign
     if (!s.eth_steering.owned || !s.eth_steering.live) return false;
     if (!s.hca.ethernet_uar_partitioned()) return false;
     if (!s.network.data_path() || !s.network.lro_advertised() || s.network.lro_offload_faulted()) return false;
-    if (!s.eth_queues.rss || !s.eth_queues.tss || s.eth_queues.rx_count != 8 || s.eth_queues.tx_count != 8 ||
-        s.eth_queues.rx_workers != 8 || s.rx_worker_active_sample != 8 || s.rx_prepare_sample.mode != 2 || !s.eth_ipv6)
+    if (!s.eth_queues.rss || !s.eth_queues.tss || s.eth_queues.rx_count != s.eth_profile_size ||
+        s.eth_queues.tx_count != s.eth_profile_size || s.eth_queues.rx_workers != s.eth_profile_size ||
+        s.rx_worker_active_sample != s.eth_profile_size || s.rx_prepare_sample.mode != 2 || !s.eth_ipv6)
         return false;
     if (!s.eth_queues.lro || !s.eth_queues.lro_general || !s.eth_queues.lro_software || s.eth_queues.lro_experimental ||
         !s.eth_queues.lro_flow.empty() || s.eth_lro_test_fault_once)
@@ -4466,6 +6201,30 @@ void RealMLX5CX5Native::rematch_call(void *context, void *arg) {
     nub->release();
     (void)thread_call_free(static_cast<thread_call_t>(arg));
 }
+void RealMLX5CX5Native::at_start_call(void *context, void *arg) {
+    auto *self = static_cast<RealMLX5CX5Native *>(context);
+    // start() has to have returned, and its registration settled.
+    for (unsigned i = 0; i < 100 && (i < 5 || __atomic_load_n(&self->starting_, __ATOMIC_ACQUIRE)); ++i)
+        IOSleep(100);
+    const char *result = "driver gone before they were made";
+    if (!self->isInactive() && !__atomic_load_n(&self->starting_, __ATOMIC_ACQUIRE)) {
+        result = "refused";
+        if (auto *dictionary = OSDictionary::withCapacity(1)) {
+            if (auto *number = OSNumber::withNumber(self->at_start_command_, 64)) {
+                dictionary->setObject("RealMLX5SriovCommand", number);
+                number->release();
+                // What was made, or why not, is in RealMLX5SriovStatus as
+                // after the command.
+                if (self->apply_settings(dictionary) == kIOReturnSuccess) result = "made";
+            }
+            dictionary->release();
+        }
+    }
+    self->setProperty("RealMLX5SriovAtStartResult", result);
+    IOLog("realmlx5 native: virtual functions at start: %s\n", result);
+    self->release();
+    (void)thread_call_free(static_cast<thread_call_t>(arg));
+}
 void RealMLX5CX5Native::auto_recover_call(void *context, void *arg) {
     auto *self = static_cast<RealMLX5CX5Native *>(context);
     (void)self->recover_port(true);
@@ -4473,11 +6232,35 @@ void RealMLX5CX5Native::auto_recover_call(void *context, void *arg) {
     self->release();
     (void)thread_call_free(static_cast<thread_call_t>(arg));
 }
+void RealMLX5CX5Native::remove_virtual_functions(const char *why) {
+#if REALMLX5_SRIOV
+    // Their drivers, or whoever was given them, lose the device the way an
+    // unplugged one goes, and the card's switch stops forwarding to them,
+    // while this function can still tell the card so. They are not made
+    // again afterwards: that is `realmlx5 sriov create` once more. Not
+    // tried on a card: neither a sleep nor an unplug with any made.
+    if (!state_ || !state_->hca.transport.vf_made_) return;
+    auto *offset = OSDynamicCast(OSNumber, getProperty("RealMLX5SriovCapabilityOffset"));
+    char text[1280] = "";
+    IOLog("realmlx5 native: removing %u virtual functions: %s\n", state_->hca.transport.vf_made_, why);
+    const int commands = state_->verbs.commands_enter(true);
+    state_->hca.transport.vf_remove(offset ? offset->unsigned32BitValue() : 0, text, sizeof(text));
+    if (commands > 0) state_->verbs.commands_leave();
+    setProperty("RealMLX5SriovStatus", text);
+    setProperty("RealMLX5SriovVfsMade", state_->hca.transport.vf_made_, 32);
+#else
+    (void)why;
+#endif
+}
 IOReturn RealMLX5CX5Native::recover_port(bool automatic) {
     if (!control_) return kIOReturnNotReady;
     auto *nub = getProvider();
     IOLockLock(control_);
-    if (!state_ || !nub || stopping_ || tearing_down_ || recovering_ || retained_) {
+    // A driver that has been told to go does not reset its function and ask
+    // for it to be matched again: that starts a second driver on a device
+    // someone is taking away.
+    if (!state_ || !nub || stopping_ || tearing_down_ || recovering_ || retained_ || isInactive() ||
+        nub->isInactive()) {
         IOLockUnlock(control_);
         return kIOReturnBusy;
     }
@@ -4487,6 +6270,8 @@ IOReturn RealMLX5CX5Native::recover_port(bool automatic) {
         return kIOReturnNotPermitted;
     }
     recovering_ = true;
+    // A reset of this function takes its virtual functions with it.
+    remove_virtual_functions("port reset");
     // What it was, for whoever looks afterwards: the new driver starts clean.
     nub->setProperty("RealMLX5RecoveredFaultCommand", s.hca.transport.fault_opcode, 32);
     nub->setProperty("RealMLX5RecoveredFaultError", s.hca.transport.fault_error, 32);
@@ -4593,6 +6378,7 @@ bool RealMLX5CX5Native::sleep_armed() {
         return false;
     }
     auto &s = *state_;
+    s.hca.ethernet_pools_trim();
     uint8_t modes = 0;
     const bool armed = s.hca.wake_supported && s.hca.wake_modes(modes) && modes &&
                        pci->hasPCIPowerManagement(kPCIPMCPMESupportFromD3Cold) &&
@@ -4651,6 +6437,9 @@ IOReturn RealMLX5CX5Native::setProperties(OSObject *properties) {
     // register), so only an administrator (root) process may change them.
     const IOReturn privilege = IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator);
     if (privilege != kIOReturnSuccess) return kIOReturnNotPrivileged;
+    return apply_settings(properties);
+}
+IOReturn RealMLX5CX5Native::apply_settings(OSObject *properties) {
     auto *dictionary = OSDynamicCast(OSDictionary, properties);
     if (!dictionary || !control_) return kIOReturnBadArgument;
     // Recovery is asked for on a port that may be quarantined, so it is
@@ -4757,9 +6546,56 @@ IOReturn RealMLX5CX5Native::setProperties(OSObject *properties) {
             return kIOReturnSuccess;
         }
     }
+    // The send path's settings (docs/ethernet-queue-scaling.md, "Send
+    // service"). The first two are taken when the Ethernet engine next
+    // starts (the interface down and up); the wait applies at once.
+    if (dictionary->getCount() == 1) {
+        static const char *const send_keys[] = {"RealMLX5EthTxDirect", "RealMLX5EthTxWorkers",
+                                                "RealMLX5EthTxWaitMicroseconds"};
+        for (unsigned i = 0; i < 3; ++i) {
+            OSObject *value = dictionary->getObject(send_keys[i]);
+            if (!value) continue;
+            auto *number = OSDynamicCast(OSNumber, value);
+            const uint64_t raw = number                     ? number->unsigned64BitValue()
+                                 : value == kOSBooleanTrue  ? 1
+                                 : value == kOSBooleanFalse ? 0
+                                                            : ~0ull;
+            const uint64_t limit = i == 0   ? 1
+                                   : i == 1 ? State::tx_workers_max
+                                            : cx5_native::AppleProvider::ethernet_tx_wait_max;
+            if (raw > limit) {
+                IOLockUnlock(control_);
+                return kIOReturnBadArgument;
+            }
+            if (i < 2) s.profile_rebuild = true;
+            if (i == 0) {
+                s.verbs.ethernet_tx_lanes_request(raw != 0);
+                s.hca.ethernet_channel_tx = s.eth_channels && raw != 0;
+            } else if (i == 1)
+                s.tx_worker_wanted = unsigned(raw);
+            else
+                s.verbs.ethernet_tx_wait_set(uint32_t(raw));
+            setProperty(send_keys[i], raw, 32);
+            IOLockUnlock(control_);
+            return kIOReturnSuccess;
+        }
+    }
     {
-        static const char *const allowed[] = {"RealMLX5MaxReadRequestBytes", "RealMLX5RelaxedOrdering",
-                                              "RealMLX5AckRequestEveryPacket", "RealMLX5EthLroHardware"};
+        static const char *const allowed[] = {
+            "RealMLX5MaxReadRequestBytes", "RealMLX5RelaxedOrdering", "RealMLX5AckRequestEveryPacket",
+            "RealMLX5EthLroHardware", "RealMLX5EthRxTicketRounds", "RealMLX5EthProfileQueues",
+            "RealMLX5EthRxWakePending", "RealMLX5EthTxHandoff", "RealMLX5EthTxSingleCopy", "RealMLX5EthRxOwnInput",
+            "RealMLX5EthTxFullQuiet", "RealMLX5EthTxFlowSpread", "RealMLX5EthTxSlotReuse", "RealMLX5EthTxNoCopy",
+            "RealMLX5EthTxNoCopyMapMegabytes",
+#if REALMLX5_DEBUG
+            // Test settings and the raw command: a debug build's only.
+            "RealMLX5EthTxNoCopyPieces", "RealMLX5EthTxNoCopySingleMin", "RealMLX5SriovProbeTest", "RealMLX5SriovRaw",
+#endif
+            "RealMLX5SriovCommand", "RealMLX5EthTxPollMicroseconds", "RealMLX5EthChannelSpare0",
+            "RealMLX5EthRxOutOfBufferRead", "RealMLX5EthChannels", "RealMLX5EthRxLoanMinBytes",
+            "RealMLX5EthRxLoanPieceBytes", "RealMLX5EthCqeCompression", "RealMLX5KernelBlueFlameBytes",
+            "RealMLX5EthRxCqPeriodMicroseconds", "RealMLX5EthRxCqCount", "RealMLX5EthTxCqPeriodMicroseconds",
+            "RealMLX5EthTxCqCount"};
         if (dictionary->getCount() != 1) {
             IOLockUnlock(control_);
             return kIOReturnUnsupported;
@@ -4785,6 +6621,38 @@ IOReturn RealMLX5CX5Native::setProperties(OSObject *properties) {
             }
             const uint64_t raw = number->unsigned64BitValue();
             if (raw != 0 && raw != 128 && raw != 256 && raw != 512 && raw != 1024 && raw != 2048 && raw != 4096) {
+                IOLockUnlock(control_);
+                return kIOReturnBadArgument;
+            }
+        } else if (!strcmp(key, "RealMLX5EthRxTicketRounds") || !strcmp(key, "RealMLX5EthProfileQueues") ||
+                   !strcmp(key, "RealMLX5EthRxWakePending") || !strcmp(key, "RealMLX5EthTxHandoff") ||
+                   !strcmp(key, "RealMLX5EthTxSingleCopy") || !strcmp(key, "RealMLX5EthRxOwnInput") ||
+                   !strcmp(key, "RealMLX5EthTxFullQuiet") || !strcmp(key, "RealMLX5EthTxFlowSpread") ||
+                   !strcmp(key, "RealMLX5EthTxSlotReuse") || !strcmp(key, "RealMLX5EthTxNoCopy") ||
+                   !strcmp(key, "RealMLX5EthTxNoCopyMapMegabytes") || !strcmp(key, "RealMLX5EthTxPollMicroseconds") ||
+                   !strcmp(key, "RealMLX5EthTxNoCopyPieces") || !strcmp(key, "RealMLX5EthTxNoCopySingleMin") ||
+                   !strcmp(key, "RealMLX5SriovProbeTest") || !strcmp(key, "RealMLX5SriovCommand") ||
+                   !strcmp(key, "RealMLX5EthChannelSpare0") || !strcmp(key, "RealMLX5EthRxOutOfBufferRead") ||
+                   !strcmp(key, "RealMLX5EthChannels") || !strcmp(key, "RealMLX5EthRxLoanMinBytes") ||
+                   !strcmp(key, "RealMLX5EthRxLoanPieceBytes") || !strcmp(key, "RealMLX5EthRxCqPeriodMicroseconds") ||
+                   !strcmp(key, "RealMLX5EthRxCqCount") || !strcmp(key, "RealMLX5EthTxCqPeriodMicroseconds") ||
+                   !strcmp(key, "RealMLX5EthTxCqCount") || !strcmp(key, "RealMLX5KernelBlueFlameBytes")) {
+            // The range is checked where each is taken, below.
+            if (!OSDynamicCast(OSNumber, value)) {
+                IOLockUnlock(control_);
+                return kIOReturnBadArgument;
+            }
+#if REALMLX5_DEBUG
+        } else if (!strcmp(key, "RealMLX5SriovRaw")) {
+            auto *data = OSDynamicCast(OSData, value);
+            if (!data || data->getLength() < 20 || data->getLength() > 1028 || (data->getLength() & 3)) {
+                IOLockUnlock(control_);
+                return kIOReturnBadArgument;
+            }
+#endif
+        } else if (!strcmp(key, "RealMLX5EthCqeCompression")) {
+            auto *number = OSDynamicCast(OSNumber, value);
+            if (!number || !cx5::ethernet_cqe_request_valid(number->unsigned64BitValue())) {
                 IOLockUnlock(control_);
                 return kIOReturnBadArgument;
             }
@@ -4823,6 +6691,631 @@ IOReturn RealMLX5CX5Native::setProperties(OSObject *properties) {
             IOLockUnlock(control_);
             return kIOReturnUnsupported;
         }
+        handled = true;
+    }
+    // Completion compression on the receive CQs of the software-merge
+    // queues: 0 none, 1 the layout the card prefers, 2 the basic layout.
+    // Read when those queues are next created (the interface down and up);
+    // the running CQs keep the layout they were made with, as Linux, which
+    // rebuilds its channels for this, leaves no CQ to be changed in place.
+    // Receive interrupt moderation, taken when the queues are next made.
+    // The same two for the send completion queues.
+    for (unsigned which = 0; which < 4; ++which) {
+        static const char *const names[4] = {"RealMLX5EthRxCqPeriodMicroseconds", "RealMLX5EthRxCqCount",
+                                             "RealMLX5EthTxCqPeriodMicroseconds", "RealMLX5EthTxCqCount"};
+        const char *name = names[which];
+        auto *value = OSDynamicCast(OSNumber, dictionary->getObject(name));
+        if (!value) continue;
+        const uint32_t v = value->unsigned32BitValue();
+        if (v > ((which & 1) ? 0xffffu : 0xfffu)) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        uint16_t &field = which == 0   ? s.hca.ethernet_rx_cq_period
+                          : which == 1 ? s.hca.ethernet_rx_cq_count
+                          : which == 2 ? s.hca.ethernet_tx_cq_period
+                                       : s.hca.ethernet_tx_cq_count;
+        s.profile_rebuild = s.profile_rebuild || field != v;
+        field = uint16_t(v);
+        setProperty(name, v, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthCqeCompression"))) {
+        s.profile_rebuild = s.profile_rebuild || s.hca.ethernet_cqe_request != value->unsigned8BitValue();
+        s.hca.ethernet_cqe_request = value->unsigned8BitValue();
+        setProperty("RealMLX5EthCqeCompression", s.hca.ethernet_cqe_request, 32);
+        handled = true;
+    }
+    // How many receive queues, send queues and receive workers the
+    // performance profile has: 8 or 16. Taken at the profile's next start
+    // (the interface down and up); the running queues are left as they are.
+    // The form of the kernel's own BlueFlame write: 64 or 128 bytes, or 0 to
+    // choose by the processor again at the next write.
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5KernelBlueFlameBytes"))) {
+        const uint32_t bytes = value->unsigned32BitValue();
+        if (bytes != 0 && bytes != 64 && bytes != 128) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        setProperty("RealMLX5KernelBlueFlameBytes", s.hca.transport.blueflame_block(bytes), 32);
+        handled = true;
+    }
+    // Asks the card how many packets it dropped on the receive queues for
+    // want of a posted buffer and publishes the answer.
+    if (dictionary->getObject("RealMLX5EthRxOutOfBufferRead")) {
+        uint32_t dropped = 0;
+        if (!s.verbs.ethernet_out_of_buffer(s.eth_queues, dropped)) {
+            IOLockUnlock(control_);
+            return kIOReturnUnsupported;
+        }
+        setProperty("RealMLX5EthRxOutOfBuffer", dropped, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthRxTicketRounds"))) {
+        const uint32_t rounds = value->unsigned32BitValue();
+        if (rounds < 1 || rounds > 64) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.rx_ticket_rounds = rounds;
+        setProperty("RealMLX5EthRxTicketRounds", rounds, 32);
+        handled = true;
+    }
+    // Frames of at least this size go to the stack in their receive buffer
+    // (channels only). The buffers are put under the rings at the next up;
+    // 0 stops lending at once.
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthRxLoanMinBytes"))) {
+        const uint32_t bytes = value->unsigned32BitValue();
+        if (bytes > cx5::ethernet_rx_frame_limit) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        if (bytes && !s.rx_loan_min) s.profile_rebuild = true;
+        s.rx_loan_min = bytes;
+        setProperty("RealMLX5EthRxLoanMinBytes", bytes, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthRxLoanPieceBytes"))) {
+        const uint32_t bytes = value->unsigned32BitValue();
+        if (bytes < cx5_native::RxLoanPool::piece_bytes_min || bytes > cx5_native::RxLoanPool::piece_bytes_default) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.rx_loan_piece = bytes;
+        setProperty("RealMLX5EthRxLoanPieceBytes", bytes, 32);
+        handled = true;
+    }
+    // With channels: keep TCP and UDP off worker 0's queues, so the workloop
+    // carries none of it. Taken when the queues are next made.
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthChannelSpare0"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        if (s.hca.ethernet_spare0 != (on != 0)) s.profile_rebuild = true;
+        s.hca.ethernet_spare0 = on != 0;
+        setProperty("RealMLX5EthChannelSpare0", on, 32);
+        handled = true;
+    }
+    // Receive channels, taken when the queues are next made (a down and up).
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthChannels"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        if (s.eth_channels != (on != 0)) s.profile_rebuild = true;
+        s.eth_channels = on != 0;
+        s.hca.ethernet_channel_vectors = on ? channel_vectors_ : 0;
+        s.hca.ethernet_channel_tx = on && s.verbs.ethernet_tx_lanes_requested();
+        setProperty("RealMLX5EthChannels", on, 32);
+        handled = true;
+    }
+    // Takes effect at once.
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxPollMicroseconds"))) {
+        const uint32_t us = value->unsigned32BitValue();
+        if (us > cx5_native::AppleProvider::ethernet_tx_wait_max) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.verbs.ethernet_tx_poll_set(us);
+        setProperty("RealMLX5EthTxPollMicroseconds", us, 32);
+        handled = true;
+    }
+    // The most pieces a send carries, and the least payload of a
+    // single-segment frame sent by its pieces (0: none is). Both hold for
+    // every interface of the driver, at once.
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxNoCopyPieces"))) {
+        const uint32_t pieces = value->unsigned32BitValue();
+        if (!pieces || pieces > cx5::ethernet_gather_pieces) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        __atomic_store_n(&cx5::ethernet_gather_pieces_now, pieces, __ATOMIC_RELAXED);
+        setProperty("RealMLX5EthTxNoCopyPieces", pieces, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxNoCopySingleMin"))) {
+        const uint32_t bytes = value->unsigned32BitValue();
+        if (bytes > cx5::ethernet_frame_limit) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        __atomic_store_n(&cx5::ethernet_gather_single_now, bytes, __ATOMIC_RELAXED);
+        setProperty("RealMLX5EthTxNoCopySingleMin", bytes, 32);
+        handled = true;
+    }
+#if REALMLX5_SRIOV
+#if REALMLX5_DEBUG
+    if (auto *raw = OSDynamicCast(OSData, dictionary->getObject("RealMLX5SriovRaw"))) {
+        // DIAGNOSTIC (local/diagnostic-commits.md), to be removed: one
+        // command to the card as this function, from root, for finding out
+        // what the switch's scheduler wants. Four bytes of how long a reply
+        // to ask for, then the command; the reply is left in
+        // RealMLX5SriovRawReply.
+        auto &transport = state_->hca.transport;
+        const auto *given = static_cast<const uint8_t *>(raw->getBytesNoCopy());
+        const size_t bytes = raw->getLength() - 4;
+        const size_t reply = size_t(given[0]) << 8 | given[1];
+        auto *in = static_cast<uint8_t *>(IOMallocData(2048));
+        bool done = false;
+        if (in && reply >= 16 && reply <= 1024 && !(reply & 3) && !transport.quarantined) {
+            uint8_t *out = in + 1024;
+            memset(in, 0, 2048);
+            memcpy(in, given + 4, bytes);
+            const int commands = state_->verbs.commands_enter(true);
+            done = transport.execute(in, bytes, out, reply);
+            if (commands > 0) state_->verbs.commands_leave();
+            transport.enabled = true;
+            setProperty("RealMLX5SriovRawReply", out, unsigned(reply));
+            setProperty("RealMLX5SriovRawDone", done);
+        }
+        if (in) IOFreeData(in, 2048);
+        if (!done) {
+            IOLockUnlock(control_);
+            return kIOReturnError;
+        }
+        handled = true;
+    }
+#endif
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5SriovCommand"))) {
+        // `realmlx5 sriov`: virtual functions made and removed on this
+        // physical function, and one's address or port state changed. What
+        // happened is left in RealMLX5SriovStatus; refused, nothing changed.
+        const uint64_t command = value->unsigned64BitValue();
+        const unsigned operation = realmlx5_sriov_command_operation(command),
+                       number = realmlx5_sriov_command_number(command);
+        const uint64_t given = realmlx5_sriov_command_given(command);
+        auto *pci = OSDynamicCast(IOPCIDevice, getProvider());
+        auto *offset = OSDynamicCast(OSNumber, getProperty("RealMLX5SriovCapabilityOffset"));
+        const uint32_t at = offset ? offset->unsigned32BitValue() : 0;
+        auto &transport = state_->hca.transport;
+        char text[1280] = "";
+        bool done = false;
+        // Every one of these commands the card, through the slot the verbs
+        // commands use: under their lock, taken after this one as the MTU
+        // change takes it.
+        const int commands = state_->verbs.commands_enter(true);
+        if (!pci || pci->isInactive() || !at || pci->getFunctionNumber()) {
+            snprintf(text, sizeof(text), "virtual functions are made on the card's first port");
+        } else if (operation == REALMLX5_SRIOV_CREATE) {
+            if (number < 1 || number > REALMLX5_SRIOV_MAX_VFS) {
+                snprintf(text, sizeof(text), "count %u: one to %u", number, REALMLX5_SRIOV_MAX_VFS);
+            } else {
+                // What each may ask of the port's pool of vectors: what
+                // the setting says when that many are left after this
+                // card's physical functions and the bridges, fewer (two at
+                // least) when they are not.
+                auto number_of = [&](const char *name, uint32_t otherwise) {
+                    auto *found = OSDynamicCast(OSNumber, getProperty(name));
+                    return found ? found->unsigned32BitValue() : otherwise;
+                };
+                // Bits 16 to 23 of what the command gives: one more than
+                // the count asked for with it (1: none at all), 0 for the
+                // setting's.
+                const uint32_t with = uint32_t(given >> 16) & 0xff;
+                transport.vf_vectors_each_ =
+                    with == 1 ? 0xff
+                              : cx5::sriov_vf_vectors(number_of("RealMLX5SriovVectorPool", 0),
+                                                      number_of("RealMLX5SriovVectorsAsked", 3) *
+                                                          ((pci->configRead8(0x0e) & 0x80) ? 2 : 1),
+                                                      number, with ? with - 1 : number_of("RealMLX5SriovVfVectors", 3));
+                transport.vf_make(at, number, uint32_t(given) & 0xfff, false, state_->hca.mac, text, sizeof(text));
+                // Made: every device exists and the switch forwards to them.
+                done =
+                    transport.vf_made_ == number && transport.vf_devices_[number - 1].nub && transport.vf_table_made_;
+            }
+        } else if (operation == REALMLX5_SRIOV_REMOVE) {
+            transport.vf_remove(at, text, sizeof(text));
+            done = !transport.vf_made_;
+        } else if (operation == REALMLX5_SRIOV_MAC) {
+            uint8_t mac[6];
+            for (unsigned i = 0; i < 6; ++i)
+                mac[i] = uint8_t(given >> (40 - 8 * i));
+            done = realmlx5_sriov_mac_usable(given) && transport.vf_set_mac(number, mac);
+            snprintf(text, sizeof(text), "virtual function %u address %s", number, done ? "set" : "refused");
+        } else if (operation == REALMLX5_SRIOV_LINK) {
+            done = transport.vf_set_link(number, unsigned(given));
+            snprintf(text, sizeof(text), "virtual function %u port state %s", number, done ? "set" : "refused");
+        } else if (operation == REALMLX5_SRIOV_RATE) {
+            // Only where the card says its switch has a scheduler, as this
+            // function reads it: a process is not shown these.
+            const uint32_t most = uint32_t(given), share = uint32_t(given >> 32) & 0xffff;
+            realmlx5_sriov_qos qos{};
+            if (auto *page = static_cast<uint8_t *>(IOMallocData(4096))) {
+                if (state_->hca.capability_page(REALMLX5_CAP_QOS, page)) realmlx5_sriov_qos_decode(page, 4096, &qos);
+                IOFreeData(page, 4096);
+            }
+            if (!qos.esw_scheduling || (most && !qos.esw_rate_limit) || (share && !qos.esw_bw_share))
+                snprintf(text, sizeof(text),
+                         "the card's switch offers no such limit (scheduler %u, a ceiling %u, a share %u)",
+                         qos.esw_scheduling, qos.esw_rate_limit, qos.esw_bw_share);
+            else if (share > qos.max_share)
+                snprintf(text, sizeof(text), "share %u: at most %u", share, qos.max_share);
+            else {
+                done = number < transport.vf_made_ && transport.vf_set_rate(number, most, share);
+                if (done)
+                    snprintf(text, sizeof(text), "virtual function %u: at most %u Mbit/s sent, share %u", number, most,
+                             share);
+                else
+                    snprintf(text, sizeof(text), "virtual function %u: rate refused (status %u syndrome %08x)", number,
+                             transport.vf_policy_status_, transport.vf_policy_syndrome_);
+            }
+        } else if (operation == REALMLX5_SRIOV_VLAN || operation == REALMLX5_SRIOV_SPOOF) {
+            // One of the two changes and the other stays as it is.
+            const bool vlan_asked = operation == REALMLX5_SRIOV_VLAN;
+            const unsigned index = number < 6 ? number : 0;
+            const uint16_t vlan = vlan_asked ? uint16_t(given & 0xfff) : transport.vf_vlans_[index];
+            const unsigned priority = vlan_asked ? unsigned(given >> 12) & 7 : transport.vf_vlan_priorities_[index];
+            const bool check = vlan_asked ? transport.vf_spoof_checks_[index] : (given & 1) != 0;
+            done = number < transport.vf_made_ && transport.vf_set_policy(number, vlan, priority, check);
+            if (done)
+                snprintf(text, sizeof(text), "virtual function %u: VLAN %u priority %u, address check %s", number, vlan,
+                         vlan ? priority : 0, check ? "on" : "off");
+            else
+                snprintf(text, sizeof(text),
+                         "virtual function %u: refused at step %u (status %u syndrome %08x); no VLAN and no check",
+                         number, transport.vf_policy_stage_, transport.vf_policy_status_,
+                         transport.vf_policy_syndrome_);
+        } else {
+            snprintf(text, sizeof(text), "unknown operation %u", operation);
+        }
+        if (commands > 0) state_->verbs.commands_leave();
+        setProperty("RealMLX5SriovStatus", text);
+        setProperty("RealMLX5SriovVfsMade", transport.vf_made_, 32);
+        if (!done) {
+            IOLockUnlock(control_);
+            return kIOReturnError;
+        }
+        handled = true;
+    }
+#if REALMLX5_DEBUG
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5SriovProbeTest"))) {
+        // A TEST, not the feature: does a virtual function answer through
+        // this Mac's PCI path, and does macOS make a device for it? It
+        // writes this function's own SR-IOV capability only, and no
+        // firmware command: 1 turns one virtual function on (not its
+        // memory space) and reads its configuration header by address,
+        // 2 asks macOS to scan the bus again, 0 turns it off. 3 is 1 with
+        // six of them and the card told that function numbers are eight
+        // bits wide (ARI), which puts them at functions 2 to 7 of device 0,
+        // the only device a bridge without ARI forwarding passes; 4 tries
+        // that forwarding in the bridge above and puts it back. 6 to 8
+        // need a build with REALMLX5_SRIOV: 6 checks the private PCI
+        // record's layout on this machine, writing nothing; 7 makes a
+        // record for one virtual function, links it, and asks for a scan
+        // (seen on 26C62: macOS then makes a device for it, with a
+        // mapper); 8 is 7 and then the virtual function's first firmware
+        // command with its queue mapped through that device's mapper. What
+        // it found is left in the RealMLX5SriovTest properties. For 7 and
+        // 8 the second byte of the value is how many virtual functions (0
+        // is one, at most six) and the bits above it two for each one's
+        // owner name; the devices stay until 9 takes them away again or a
+        // restart.
+        const uint32_t whole = value->unsigned32BitValue();
+        const uint32_t step = whole & 0xff;
+        auto *pci = OSDynamicCast(IOPCIDevice, getProvider());
+        const uint32_t at = [&]() -> uint32_t {
+            auto *number = OSDynamicCast(OSNumber, getProperty("RealMLX5SriovCapabilityOffset"));
+            return number ? number->unsigned32BitValue() : 0;
+        }();
+        if (step >= 10 && step <= 12 && pci && !pci->isInactive()) {
+            // TEST: this function's own MSI-X state, on a physical or a
+            // virtual function. 10 reads the command and control words and
+            // the table's first four entries (address, data, mask) through
+            // this driver's mapping of the memory the table is in. 11
+            // writes one word of the table: entry in bits 8 to 11, word in
+            // bits 12 and 13, the word in the value's upper half. 12 writes
+            // the control word from bits 16 to 31.
+            auto &transport = state_->hca.transport;
+            UInt8 msix = 0;
+            pci->findPCICapability(0x11, &msix);
+            const uint32_t place = msix ? pci->configRead32(msix + 4) : 7;
+            char text[512] = "no MSI-X table in the first memory range";
+            if (msix && !(place & 7)) {
+                if (step == 11)
+                    (void)transport.write32((place & ~7u) + ((whole >> 8) & 0xf) * 16 + ((whole >> 12) & 3) * 4,
+                                            OSSwapInt32(uint32_t(value->unsigned64BitValue() >> 32)));
+                if (step == 12) pci->configWrite16(msix + 2, uint16_t(whole >> 16));
+                int used = snprintf(text, sizeof(text), "command %#x control %#x table at %#x:", pci->configRead16(4),
+                                    pci->configRead16(msix + 2), place);
+                for (unsigned word = 0; word < 16 && used > 0 && size_t(used) < sizeof(text); ++word)
+                    used += snprintf(text + used, sizeof(text) - size_t(used), "%s%x", word % 4 ? " " : " | ",
+                                     OSSwapInt32(transport.read32((place & ~7u) + word * 4)));
+            }
+            setProperty("RealMLX5SriovMsixState", text);
+            IOLockUnlock(control_);
+            return kIOReturnSuccess;
+        }
+        if (step > 9 || !pci || pci->isInactive()) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        if (!at) {
+            setProperty("RealMLX5SriovTestStatus", "no SR-IOV capability on this function");
+        } else if (step == 0) {
+            const uint16_t control = pci->extendedConfigRead16(at + 0x08);
+            pci->extendedConfigWrite16(
+                at + 0x08, control & ~uint16_t(REALMLX5_SRIOV_PCI_VF_ENABLE | REALMLX5_SRIOV_PCI_VF_MEMORY));
+            IOSleep(100);
+            pci->extendedConfigWrite16(at + 0x10, 0);
+            const uint16_t off = pci->extendedConfigRead16(at + 0x08);
+            pci->extendedConfigWrite16(at + 0x08, off & ~uint16_t(REALMLX5_SRIOV_PCI_ARI_HIERARCHY));
+            setProperty("RealMLX5SriovTestControl", pci->extendedConfigRead16(at + 0x08), 16);
+            setProperty("RealMLX5SriovTestStatus", "off");
+        } else if (step >= 6 && step <= 9) {
+#if REALMLX5_SRIOV
+            char why[160];
+            const bool ok = realmlx5_pci_private::layout_agrees(pci, why, sizeof(why));
+            char text[1280];
+            if (!ok || step == 6) {
+                snprintf(text, sizeof(text), "layout %s: %s", ok ? "ok" : "mismatch", why);
+                setProperty("RealMLX5SriovTestStatus", text);
+            } else {
+                const uint32_t count = (whole >> 8) & 0xff;
+                // With no count in the value, the setting's (RealMLX5SriovVfs).
+                unsigned vfs = 1;
+                if (auto *setting = OSDynamicCast(OSNumber, getProperty("RealMLX5SriovVfs")))
+                    vfs = setting->unsigned32BitValue() >= 1 && setting->unsigned32BitValue() <= 6
+                              ? setting->unsigned32BitValue()
+                              : 1;
+                const int commands = state_->verbs.commands_enter(true);
+                if (step == 9)
+                    state_->hca.transport.vf_remove(at, text, sizeof(text));
+                else
+                    state_->hca.transport.vf_make(at, count ? count : vfs, whole >> 16, step == 8,
+                                                  (whole & 0x10000000u) ? state_->hca.mac : nullptr, text,
+                                                  sizeof(text));
+                if (commands > 0) state_->verbs.commands_leave();
+                setProperty("RealMLX5SriovTestStatus", text);
+                // As the card holds it now, not as it was at start.
+                setProperty("RealMLX5SriovTestControl", pci->extendedConfigRead16(at + 0x08), 16);
+                setProperty("RealMLX5SriovTestNumVfs", pci->extendedConfigRead16(at + 0x10), 16);
+            }
+#else
+            setProperty("RealMLX5SriovTestStatus", "build without REALMLX5_SRIOV");
+#endif
+        } else if (step == 5) {
+            // One virtual function brought up to its first command.
+            auto *probe = IONew(cx5_native::Transport::VfProbe, 1);
+            if (probe) {
+                state_->hca.transport.vf_probe(at, *probe);
+                if (OSData *data = OSData::withBytes(probe, sizeof(*probe))) {
+                    setProperty("RealMLX5SriovTestProbe", data);
+                    data->release();
+                }
+                char text[768];
+                snprintf(text, sizeof(text),
+                         "stage %u; firmware enable %u/%#x; window %#llx-%#llx own %#llx (cpu %#llx) other %#llx; "
+                         "VF BAR %#llx bytes at %#llx; memory windows bridge %08x parent %08x set %08x; control %#x VF "
+                         "command %#x; header %08x %08x %08x %08x %08x; "
+                         "queue %#llx read %08x %08x starting %08x; completed %u polls %u delivery %u status %u "
+                         "syndrome %#x",
+                         probe->stage, probe->enable_status, probe->enable_syndrome, probe->window_base,
+                         probe->window_limit, probe->own_bar, probe->own_physical, probe->other_bar,
+                         probe->vf_bar_bytes, probe->vf_bar, probe->bridge_memory, probe->parent_memory,
+                         probe->bridge_memory_set, probe->control, probe->vf_command, probe->segment[0],
+                         probe->segment[1], probe->segment[2], probe->segment[3], probe->segment[4], probe->queue_dma,
+                         probe->queue_read[0], probe->queue_read[1], probe->starting, probe->completed, probe->polls,
+                         probe->delivery, probe->status, probe->syndrome);
+                setProperty("RealMLX5SriovTestStatus", text);
+                IODelete(probe, cx5_native::Transport::VfProbe, 1);
+            }
+        } else if (step == 4) {
+            IOService *above = pci->getProvider();
+            auto *bridge = OSDynamicCast(IOPCIDevice, above ? above->getProvider() : nullptr);
+            UInt8 express = 0;
+            if (!bridge || !bridge->findPCICapability(0x10, &express) || express < 0x40) {
+                setProperty("RealMLX5SriovTestStatus", "no bridge device above");
+            } else {
+                const uint16_t before = bridge->configRead16(express + 0x28);
+                bridge->configWrite16(express + 0x28, before | 0x20);
+                const uint16_t during = bridge->configRead16(express + 0x28);
+                bridge->configWrite16(express + 0x28, before);
+                setProperty("RealMLX5SriovTestBridgeControl2", uint32_t(before) << 16 | during, 32);
+                setProperty("RealMLX5SriovTestStatus",
+                            (during & 0x20) ? "bridge takes ARI forwarding" : "bridge refuses ARI forwarding");
+            }
+        } else if (step == 1 || step == 3) {
+            const uint16_t total = pci->extendedConfigRead16(at + 0x0e);
+            const uint16_t control = pci->extendedConfigRead16(at + 0x08);
+            if (!total) {
+                setProperty("RealMLX5SriovTestStatus", "TotalVFs is 0");
+            } else if (control & REALMLX5_SRIOV_PCI_VF_ENABLE) {
+                setProperty("RealMLX5SriovTestStatus", "virtual functions already enabled");
+            } else {
+                const uint16_t wide = step == 3 ? uint16_t(REALMLX5_SRIOV_PCI_ARI_HIERARCHY) : uint16_t(0);
+                // The hierarchy bit first: it moves where they are.
+                pci->extendedConfigWrite16(at + 0x08, control | wide);
+                pci->extendedConfigWrite16(at + 0x10, step == 3 ? 6 : 1);
+                pci->extendedConfigWrite16(at + 0x08, control | wide | REALMLX5_SRIOV_PCI_VF_ENABLE);
+                IOSleep(150);
+                const uint16_t offset = pci->extendedConfigRead16(at + 0x14);
+                const uint16_t stride = pci->extendedConfigRead16(at + 0x16);
+                const uint32_t own = uint32_t(pci->getBusNumber()) << 8 | uint32_t(pci->getDeviceNumber()) << 3 |
+                                     pci->getFunctionNumber();
+                const uint32_t vf = (own + offset) & 0xffff;
+                IOPCIAddressSpace space{};
+                space.s.busNum = uint8_t(vf >> 8);
+                space.s.deviceNum = (vf >> 3) & 0x1f;
+                space.s.functionNum = vf & 7;
+                // The header words a scan and a driver would read.
+                static const uint8_t words[] = {0x00, 0x04, 0x08, 0x0c, 0x10, 0x2c, 0x34, 0x3c};
+                uint32_t header[sizeof(words)];
+                for (unsigned i = 0; i < sizeof(words); ++i)
+                    header[i] = pci->configRead32(space, words[i]);
+                if (OSData *data = OSData::withBytes(header, sizeof(header))) {
+                    setProperty("RealMLX5SriovTestVfHeader", data);
+                    data->release();
+                }
+                // Vendor and device id, then class, of functions 1 to 7 of
+                // this device, whatever is there.
+                uint32_t others[14];
+                for (unsigned f = 1; f < 8; ++f) {
+                    IOPCIAddressSpace other{};
+                    other.s.busNum = pci->getBusNumber();
+                    other.s.deviceNum = pci->getDeviceNumber();
+                    other.s.functionNum = f;
+                    others[(f - 1) * 2] = pci->configRead32(other, 0x00);
+                    others[(f - 1) * 2 + 1] = pci->configRead32(other, 0x08);
+                }
+                if (OSData *data = OSData::withBytes(others, sizeof(others))) {
+                    setProperty("RealMLX5SriovTestFunctions", data);
+                    data->release();
+                }
+                setProperty("RealMLX5SriovTestVfRoutingId", vf, 32);
+                setProperty("RealMLX5SriovTestVfOffset", offset, 16);
+                setProperty("RealMLX5SriovTestVfStride", stride, 16);
+                setProperty("RealMLX5SriovTestVfDeviceId", pci->extendedConfigRead16(at + 0x1a), 16);
+                setProperty("RealMLX5SriovTestControl", pci->extendedConfigRead16(at + 0x08), 16);
+                setProperty("RealMLX5SriovTestNumVfs", pci->extendedConfigRead16(at + 0x10), 16);
+                setProperty("RealMLX5SriovTestStatus", "one virtual function enabled");
+            }
+        } else {
+            // The bridge this card is below, asked to look at its bus again.
+            IOService *above = pci->getProvider();
+            auto *bridge = OSDynamicCast(IOPCIDevice, above ? above->getProvider() : nullptr);
+            if (!bridge) {
+                setProperty("RealMLX5SriovTestStatus", "no bridge device above");
+            } else {
+                IOLockUnlock(control_);
+                const IOReturn scan = bridge->kernelRequestProbe(kIOPCIProbeOptionNeedsScan | kIOPCIProbeOptionDone);
+                IOLockLock(control_);
+                setProperty("RealMLX5SriovTestScan", uint32_t(scan), 32);
+                setProperty("RealMLX5SriovTestStatus", "scan asked for");
+            }
+        }
+        handled = true;
+    }
+#endif // REALMLX5_DEBUG
+#endif
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxNoCopyMapMegabytes"))) {
+        // The most of the stack's memory kept mapped for the card, which
+        // comes out of the window registered memory also needs. Lowered,
+        // the mappings over it go as the sends using them finish; 0 maps
+        // nothing, and every send is copied.
+        const uint32_t megabytes = value->unsigned32BitValue();
+        if (megabytes > 1024) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.send_map_megabytes = megabytes;
+        s.send_map.limit(uint32_t((uint64_t(megabytes) << 20) >> PAGE_SHIFT));
+        if (s.send_map.live() > s.send_map.limit()) s.send_map.shed();
+        setProperty("RealMLX5EthTxNoCopyMapMegabytes", megabytes, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxNoCopy"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.verbs.ethernet_tx_no_copy(on != 0);
+        setProperty("RealMLX5EthTxNoCopy", on, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxSlotReuse"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        __atomic_store_n(&s.hca.ethernet_tx_slot_reuse, on != 0, __ATOMIC_RELAXED);
+        setProperty("RealMLX5EthTxSlotReuse", on, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxFlowSpread"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.verbs.ethernet_tx_flow_spread(on != 0);
+        setProperty("RealMLX5EthTxFlowSpread", on, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxFullQuiet"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.network.out_full_quiet(on != 0);
+        setProperty("RealMLX5EthTxFullQuiet", on, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthRxOwnInput"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.rx_own_input = on != 0;
+        setProperty("RealMLX5EthRxOwnInput", on, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxSingleCopy"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.verbs.ethernet_tx_single_copy(on != 0);
+        setProperty("RealMLX5EthTxSingleCopy", on, 32);
+        handled = true;
+    }
+    // Takes effect at once; without channels that own send queues it does
+    // nothing.
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthTxHandoff"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.tx_handoff = on != 0;
+        setProperty("RealMLX5EthTxHandoff", on, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthRxWakePending"))) {
+        const uint32_t on = value->unsigned32BitValue();
+        if (on > 1) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.rx_wake_pending = on != 0;
+        setProperty("RealMLX5EthRxWakePending", on, 32);
+        handled = true;
+    }
+    if (auto *value = OSDynamicCast(OSNumber, dictionary->getObject("RealMLX5EthProfileQueues"))) {
+        const uint32_t size = value->unsigned32BitValue();
+        if (!cx5_native::Hca::ethernet_profile_size(size)) {
+            IOLockUnlock(control_);
+            return kIOReturnBadArgument;
+        }
+        s.eth_profile_size_next = size;
+        setProperty("RealMLX5EthProfileQueues", size, 32);
         handled = true;
     }
     if (auto *value = dictionary->getObject("RealMLX5AckRequestEveryPacket")) {
@@ -4923,13 +7416,20 @@ IOReturn RealMLX5CX5Native::apply_profile_operation_locked(State &s, ProfileOper
         setProperty("RealMLX5EthernetRefusal", "profile-raw-guard-failed");
         return kIOReturnUnsupported;
     }
-    s.eth_rss_queues = 8;
-    s.eth_tss_queues = 8;
+    // A kernel build that keeps the two segment-count functions elsewhere:
+    // the profile runs as it is, joining nothing on receive.
+    s.hca.ethernet_lro_no_merge = s.network.lro_passthrough();
+    setProperty("RealMLX5EthLroMerge", !s.hca.ethernet_lro_no_merge);
+    // The size asked for takes effect here, at a start, and nowhere else.
+    const unsigned previous_size = s.eth_profile_size;
+    s.eth_profile_size = s.eth_profile_size_next;
+    s.eth_rss_queues = s.eth_profile_size;
+    s.eth_tss_queues = s.eth_profile_size;
     s.eth_rss_custom = true;
     s.eth_tss_custom = true;
     s.eth_rss = true;
     s.eth_tss = true;
-    s.eth_rx_workers = 8;
+    s.eth_rx_workers = s.eth_profile_size;
     s.eth_rx_prepare_mode = 2;
     s.eth_ipv6 = true;
     s.eth_lro = true;
@@ -4939,6 +7439,7 @@ IOReturn RealMLX5CX5Native::apply_profile_operation_locked(State &s, ProfileOper
     s.eth_lro_flow = {};
     s.eth_lro_test_fault_once = false;
     if (!profile_exact(s)) {
+        s.eth_profile_size = previous_size;
         s.eth_rss_queues = previous.rss;
         s.eth_tss_queues = previous.tss;
         s.eth_rx_workers = previous.workers;
@@ -4986,6 +7487,7 @@ IOReturn RealMLX5CX5Native::apply_profile_operation_locked(State &s, ProfileOper
     setProperty("RealMLX5EthernetProfile", "performance");
     setProperty("RealMLX5EthernetProfileActive", "none");
     setProperty("RealMLX5EthernetRefusal", "none");
+    setProperty("RealMLX5EthProfileQueuesActive", s.eth_profile_size, 32);
     return kIOReturnSuccess;
 }
 
@@ -5108,7 +7610,7 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
     }
     if (next == cx5::EthernetStage::queues && s.eth_stage == cx5::EthernetStage::probe) {
         // Vectors are chosen before the queue set is built, on every build.
-        s.verbs.ethernet_set_vectors(interrupt_ ? 0 : 0xff, interrupt2_ ? 1 : 0xff);
+        s.verbs.ethernet_set_vectors(interrupt_ ? 0 : 0xff, one_vector_ ? 0 : interrupt2_ ? 1 : 0xff);
         // No RQT: the untouched default pair becomes one real direct RX
         // queue, never an implicit two-object pair that reports two active.
         // An explicit numbered multi-RQ layout is refused by HCA instead
@@ -5199,6 +7701,13 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         setProperty("RealMLX5EthCqeCompress", s.eth_queues.cqe_compress);
         setProperty("RealMLX5EthCqeCompressTimeout", s.eth_queues.cqe_compress_timeout, 32);
         setProperty("RealMLX5EthCqeCompressMax", s.eth_queues.cqe_compress_max, 32);
+        // What was asked (0 none, 1 the device's layout, 2 basic), what the
+        // card reports (bit 0 compression, bit 1 the enhanced layout) and
+        // the layout these queues have (0 none, 1 basic, 2 enhanced).
+        setProperty("RealMLX5EthCqeCompression", s.hca.ethernet_cqe_request, 32);
+        setProperty("RealMLX5EthCqeCompressionCap",
+                    uint32_t(s.eth_queues.cqe_cap ? 1 : 0) | uint32_t(s.eth_queues.cqe_cap_enhanced ? 2 : 0), 32);
+        setProperty("RealMLX5EthCqeCompressionActive", uint32_t(s.eth_queues.cqe_layout), 32);
         setProperty("RealMLX5EthLroLocal", uint32_t(s.eth_queues.lro_flow.local_ipv4), 32);
         setProperty("RealMLX5EthLroPeer", uint32_t(s.eth_queues.lro_flow.peer_ipv4), 32);
         setProperty("RealMLX5EthLroPort", uint32_t(s.eth_queues.lro_flow.local_port), 32);
@@ -5328,7 +7837,7 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         publish_queue_layout();
         setProperty("RealMLX5EthSteering", "removed");
         setProperty("RealMLX5EthRxStarted", false);
-        s.verbs.ethernet_set_vectors(interrupt_ ? 0 : 0xff, interrupt2_ ? 1 : 0xff);
+        s.verbs.ethernet_set_vectors(interrupt_ ? 0 : 0xff, one_vector_ ? 0 : interrupt2_ ? 1 : 0xff);
         // No RQT: the untouched default pair becomes one real direct RX
         // queue, never an implicit two-object pair that reports two active.
         // An explicit numbered multi-RQ layout is refused by HCA instead
@@ -5410,6 +7919,13 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         setProperty("RealMLX5EthCqeCompress", s.eth_queues.cqe_compress);
         setProperty("RealMLX5EthCqeCompressTimeout", s.eth_queues.cqe_compress_timeout, 32);
         setProperty("RealMLX5EthCqeCompressMax", s.eth_queues.cqe_compress_max, 32);
+        // What was asked (0 none, 1 the device's layout, 2 basic), what the
+        // card reports (bit 0 compression, bit 1 the enhanced layout) and
+        // the layout these queues have (0 none, 1 basic, 2 enhanced).
+        setProperty("RealMLX5EthCqeCompression", s.hca.ethernet_cqe_request, 32);
+        setProperty("RealMLX5EthCqeCompressionCap",
+                    uint32_t(s.eth_queues.cqe_cap ? 1 : 0) | uint32_t(s.eth_queues.cqe_cap_enhanced ? 2 : 0), 32);
+        setProperty("RealMLX5EthCqeCompressionActive", uint32_t(s.eth_queues.cqe_layout), 32);
         setProperty("RealMLX5EthLroLocal", uint32_t(s.eth_queues.lro_flow.local_ipv4), 32);
         setProperty("RealMLX5EthLroPeer", uint32_t(s.eth_queues.lro_flow.peer_ipv4), 32);
         setProperty("RealMLX5EthLroPort", uint32_t(s.eth_queues.lro_flow.local_port), 32);
@@ -5476,11 +7992,29 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         const bool ip_ok = prepare_eligible && s.verbs.ethernet_ip_start(s.eth_queues, s.hca.ethernet_mtu);
         bool workers_ok = ip_ok;
         if (ip_ok) workers_ok = setup_rx_worker_loops(s.eth_rx_workers);
+        if (ip_ok && workers_ok) setup_tx_worker_loops();
         if (!ip_ok || !workers_ok) {
+            // What a failed start was: not eligible at all (1), the queues'
+            // start refused (2) or the worker threads (3); with the queue
+            // step it stopped at and the last command the card refused.
+            setProperty("RealMLX5EthIpStartFailure", uint32_t(!prepare_eligible ? 1 : !ip_ok ? 2 : 3), 32);
+            setProperty("RealMLX5EthIpStartStep", s.eth_queues.step, 32);
+            // Which buffer pool the start stopped at: 1 a receive pool's
+            // memory, 2 its alignment, 3 its registration with the card,
+            // 4 a send pool's memory, 5 its registration; the queue; and
+            // the system's or the card's answer.
+            setProperty("RealMLX5EthIpStartPoolStage", s.eth_queues.open_stage, 32);
+            setProperty("RealMLX5EthIpStartPoolQueue", s.eth_queues.open_index, 32);
+            setProperty("RealMLX5EthIpStartPoolResult", s.eth_queues.open_result, 32);
+            setProperty("RealMLX5EthIpStartQueues", (uint32_t(s.eth_queues.rx_count) << 16) | s.eth_queues.tx_count,
+                        32);
+            setProperty("RealMLX5EthIpStartRefusedCommand", s.hca.last_refused, 32);
+            setProperty("RealMLX5EthIpStartRefusedSyndrome", s.hca.last_refused_syndrome, 32);
             bool stopped = true;
             purge_rx_prepare(s);
             if (ip_ok) stopped = s.verbs.ethernet_ip_stop(s.eth_queues);
             if (ip_ok && stopped) capture_stop_drops(s);
+            teardown_tx_worker_loops();
             teardown_rx_worker_loops();
             setProperty("RealMLX5EthIP", false);
             if (!stopped) {
@@ -5512,6 +8046,7 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         const auto scope = s.eth_ipv6 ? cx5::EthernetSteeringScope::ipv6 : cx5::EthernetSteeringScope::ipv4;
         if (!s.verbs.ethernet_steer(s.eth_steering, s.eth_queues, scope)) {
             s.network.data_path(false);
+            teardown_tx_worker_loops();
             teardown_rx_worker_loops();
             publish_queue_layout();
             ensure_tx_kick(false);
@@ -5567,6 +8102,7 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         const bool multicast_ok = s.network.multicast_activate();
         if (!multicast_ok) {
             s.network.data_path(false);
+            teardown_tx_worker_loops();
             teardown_rx_worker_loops();
             publish_queue_layout();
             ensure_tx_kick(false);
@@ -5670,11 +8206,10 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         // published stage: a bring-up that failed after arming the queues
         // leaves them in ip mode with an earlier stage.
         const bool was_ip = s.eth_queues.mode == cx5_native::Hca::EthernetQueues::Mode::ip;
+        teardown_tx_worker_loops();
         teardown_rx_worker_loops();
         publish_queue_layout();
-        interrupt_mode_ = false;
-        if (interrupt_) interrupt_->disable();
-        if (interrupt2_) interrupt2_->disable();
+        ethernet_interrupts_off();
         s.network.data_path(false);
         ensure_tx_kick(false);
         setProperty("RealMLX5EthIP", false);
@@ -5742,7 +8277,7 @@ IOReturn RealMLX5CX5Native::apply_stage_operation_locked(State &s, cx5::Ethernet
         s.eth_lro_test_fault_once = false;
         setProperty("RealMLX5EthLroRawKpi", false);
         setProperty("RealMLX5EthLroRawGuard", false);
-        setProperty("RealMLX5EthLroKpi", s.network.lro_delivery_available());
+        setProperty("RealMLX5EthLroKpi", s.network.lro_count_available());
         setProperty("RealMLX5EthLroRawFaults", s.network.lro_raw_faults(), 64);
         setProperty("RealMLX5EthLroRawFault", false);
         setProperty("RealMLX5EthLroTestFaultOnce", false);
@@ -5853,6 +8388,25 @@ void RealMLX5CX5Native::publish_rx_worker_samples() {
     auto &s = *state_;
     setProperty("RealMLX5EthRxWorkersActive", s.rx_worker_active_sample, 32);
     setProperty("RealMLX5EthRxPollOverlaps", s.rx_poll_overlaps_sample, 64);
+    // Read without the wave's lock: counters for a person, not for a decision.
+    for (unsigned i = 1; i < s.rx_worker_active_sample && i <= s.eth_queues.channels; ++i) {
+        const auto &w = s.rx_worker[i];
+        char name[64], text[384];
+        snprintf(name, sizeof(name), "RealMLX5EthChannel%u", i);
+        snprintf(text, sizeof(text),
+                 "irqs=%llu passes=%llu frames=%llu lists=%llu dropped=%llu closed=%llu memory=%llu kicks=%llu "
+                 "rescued=%llu tx=%llu loaned=%llu loan_misses=%llu loan_failed=%llu handoffs=%llu own_lists=%llu",
+                 w.irqs, w.passes, w.frames, w.lists, w.dropped, w.dropped_closed, w.dropped_memory, w.kicks, w.rescued,
+                 w.tx_completed, w.loaned, w.loan_misses, w.loan_failed, w.tx_handoffs, w.own_lists);
+        setProperty(name, text);
+    }
+    setProperty("RealMLX5EthRxLoanBuffers", cx5_native::RxLoanPool::total(), 32);
+    setProperty("RealMLX5EthRxLoanFree", cx5_native::RxLoanPool::available(), 32);
+    setProperty("RealMLX5EthRxLoanOut", cx5_native::RxLoanPool::out(), 64);
+    setProperty("RealMLX5EthRxWaves", s.rx_waves, 64);
+    setProperty("RealMLX5EthRxHelperWakes", s.rx_helper_wakes, 64);
+    setProperty("RealMLX5EthRxHelperSkips", s.rx_helper_skips, 64);
+    setProperty("RealMLX5EthServicePasses", s.service_passes, 64);
     for (unsigned i = 0; i < cx5_native::Hca::EthernetQueues::ethernet_rx_workers_max; ++i) {
         char name[64];
         const bool present = i < s.rx_worker_active_sample;
@@ -5907,6 +8461,10 @@ void RealMLX5CX5Native::publish_rx_worker_samples() {
     const bool profile_active = s.profile_active_sample && s.network.multicast_reconciled();
     if (!profile_active) s.profile_active_sample = 0;
     setProperty("RealMLX5EthernetProfileActive", profile_active ? "performance" : "none");
+    // Buffers that had to be built from pieces (a small guest behind an
+    // IOMMU), and the piece size of the last one.
+    setProperty("RealMLX5BuffersPieced", cx5_native::Buffer::pieced, 32);
+    setProperty("RealMLX5BufferPieceBytes", cx5_native::Buffer::pieced_bytes, 32);
 }
 
 void RealMLX5CX5Native::publish_queue_layout() {
@@ -6006,6 +8564,37 @@ void RealMLX5CX5Native::publish_queue_layout() {
     setProperty("RealMLX5EthRxGen", s.rx_sample_gen, 32);
 }
 
+// Level the interface's counters with the wire: what the port showed a
+// round ago beyond what the interface shows now. Traffic that bypasses the
+// system (RDMA, a process on the command channel) is counted only this way.
+// Ten times a second: the system reads the counters once a second on its own
+// clock, and a coarser step shows there as a second of nothing and then a
+// second of twice the rate. Every lock is try-only; a busy one is a skipped
+// round, made up by the next.
+void RealMLX5CX5Native::credit_wire() {
+    using SampleStatus = cx5_native::AppleProvider::SampleStatus;
+    auto &s = *state_;
+    if (!s.wire_credit_enabled || s.wire_counters_refused || s.wire_credit_failed || !s.eth_system_owned ||
+        !s.system_ready)
+        return;
+    uint64_t port[cx5_native::Hca::port_counter_count];
+    const SampleStatus status = s.verbs.try_sample_wire(port);
+    if (status == SampleStatus::failed && s.hca.transport.last.completed == 1 && s.hca.transport.last.firmware_status)
+        s.wire_credit_failed = true;
+    if (status == SampleStatus::skipped) ++s.sample_skips;
+    cx5::WireTotals iface;
+    if (status == SampleStatus::ok && s.network.interface_totals(iface)) {
+        const cx5::WireTotals add = s.wire_credit.step(cx5::wire_totals(port), iface);
+        s.network.credit_wire(add);
+        s.wire_credited.rx_frames += add.rx_frames;
+        s.wire_credited.rx_bytes += add.rx_bytes;
+        s.wire_credited.tx_frames += add.tx_frames;
+        s.wire_credited.tx_bytes += add.tx_bytes;
+        ++s.wire_credit_rounds;
+        s.wire_credit_fresh = true;
+    } else if (status != SampleStatus::skipped)
+        s.wire_credit.reset();
+}
 void RealMLX5CX5Native::sample_path(bool pcie_due) {
     if (!state_ || stopping_ || tearing_down_) return;
     auto &s = *state_;
@@ -6032,6 +8621,17 @@ void RealMLX5CX5Native::sample_path(bool pcie_due) {
     const bool gid_ok = s.verbs.try_gid_status(gid);
     bool pcie_sampled = false, pcie_failed = false;
     cx5_native::Hca::PcieCounters counters{};
+    // Once a second: the payload size this driver raised, put back when the
+    // system has written its own over the path (it does when virtual
+    // functions are made or removed), with the path as it then reads.
+    if (pcie_due) {
+        if (const unsigned written = s.hca.transport.reassert_payload()) {
+            s.payload_reasserts += written;
+            setProperty("RealMLX5MaxPayloadReasserted", s.payload_reasserts, 32);
+            char path[512];
+            if (s.hca.transport.configure_pcie(0, path, sizeof(path))) setProperty("RealMLX5PCIePath", path);
+        }
+    }
     if (pcie_due && !s.pcie_counters_refused) {
         // Only a firmware refusal disables PCIe sampling; a busy lock is a
         // skipped round and keeps the existing cadence.
@@ -6039,28 +8639,66 @@ void RealMLX5CX5Native::sample_path(bool pcie_due) {
         pcie_failed = status == SampleStatus::failed;
         if (status == SampleStatus::skipped) ++s.sample_skips;
     }
-    // Once a second, level the interface's counters with the wire: what
-    // the port showed a round ago beyond what the interface shows now.
+    // The interface's counters are levelled with the wire by credit_wire,
+    // more often than this; what it did since is published here.
     bool wire_credited = false, wire_failed = false;
-    if (pcie_due && s.wire_credit_enabled && !s.wire_counters_refused && s.eth_system_owned && s.system_ready) {
-        uint64_t port[cx5_native::Hca::port_counter_count];
-        const SampleStatus status = s.verbs.try_sample_wire(port);
-        wire_failed = status == SampleStatus::failed && s.hca.transport.last.completed == 1 &&
-                      s.hca.transport.last.firmware_status;
-        if (status == SampleStatus::skipped) ++s.sample_skips;
-        cx5::WireTotals iface;
-        if (status == SampleStatus::ok && s.network.interface_totals(iface)) {
-            const cx5::WireTotals add = s.wire_credit.step(cx5::wire_totals(port), iface);
-            s.network.credit_wire(add);
-            s.wire_credited.rx_frames += add.rx_frames;
-            s.wire_credited.rx_bytes += add.rx_bytes;
-            s.wire_credited.tx_frames += add.tx_frames;
-            s.wire_credited.tx_bytes += add.tx_bytes;
-            ++s.wire_credit_rounds;
-            wire_credited = true;
-        } else if (status != SampleStatus::skipped)
-            s.wire_credit.reset();
+    if (pcie_due) {
+        wire_credited = s.wire_credit_fresh;
+        wire_failed = s.wire_credit_failed;
+        s.wire_credit_fresh = false;
     }
+#if REALMLX5_SRIOV
+    // Once a second, one virtual function's counters as the card's switch
+    // has them. Under the lock that making and removing them hold, and the
+    // command lock: the query goes through the slot every verbs command
+    // uses, and two commands in it at once is a reply that matches neither.
+    // A busy lock is a skipped round.
+    const int vf_commands = pcie_due && s.hca.transport.vf_made_ ? s.verbs.commands_enter(false) : 0;
+    if (pcie_due && s.hca.transport.vf_made_ && !vf_commands) ++s.sample_skips;
+    if (vf_commands && control_ && IOLockTryLock(control_)) {
+        auto &transport = s.hca.transport;
+        const bool refused = transport.vf_counters_refused_;
+        (void)transport.vf_counters_step();
+        if (transport.vf_counters_refused_ && !refused) {
+            char text[96];
+            snprintf(text, sizeof(text), "refused: status %u syndrome %08x", transport.vf_counters_status_,
+                     transport.vf_counters_syndrome_);
+            setProperty("RealMLX5SriovCounters", text);
+        }
+        IOLockUnlock(control_);
+    }
+    if (vf_commands > 0) s.verbs.commands_leave();
+    // Once a second: every RDMA queue pair, who made it and what it was asked
+    // to move, for `realmlx5 rdma qp`. A busy lock is a skipped round.
+    if (pcie_due) {
+        uint32_t total = 0;
+        const bool had = s.qp_report_count != 0;
+        if (!s.qp_report) s.qp_report = IONew(realmlx5_qp_report, REALMLX5_QP_REPORT_MAX);
+        if (s.qp_report && s.verbs.try_qp_report(s.qp_report, REALMLX5_QP_REPORT_MAX, total) && (total || had)) {
+            const uint32_t shown = total < REALMLX5_QP_REPORT_MAX ? total : REALMLX5_QP_REPORT_MAX;
+            if (OSData *data = OSData::withBytes(s.qp_report, shown * uint32_t(sizeof(realmlx5_qp_report)))) {
+                setProperty("RealMLX5RdmaQps", data);
+                data->release();
+            }
+            setProperty("RealMLX5RdmaQpCount", total, 32);
+            s.qp_report_count = total;
+        }
+        // And every holder of the device with what it has made and keeps
+        // registered, for `realmlx5 rdma procs`.
+        const bool held = s.holder_report_count != 0;
+        if (!s.holder_report) s.holder_report = IONew(realmlx5_holder_report, REALMLX5_HOLDER_REPORT_MAX);
+        if (s.holder_report && s.verbs.try_holder_report(s.holder_report, REALMLX5_HOLDER_REPORT_MAX, total) &&
+            (total || held)) {
+            const uint32_t shown = total < REALMLX5_HOLDER_REPORT_MAX ? total : REALMLX5_HOLDER_REPORT_MAX;
+            if (OSData *data = OSData::withBytes(s.holder_report, shown * uint32_t(sizeof(realmlx5_holder_report)))) {
+                setProperty("RealMLX5RdmaHolders", data);
+                data->release();
+            }
+            setProperty("RealMLX5RdmaHolderCount", total, 32);
+            s.holder_report_count = total;
+        }
+    }
+#endif
     const uint64_t elapsed = uptime_nanoseconds() - began;
     if (elapsed > s.sample_max_ns) s.sample_max_ns = elapsed;
     if (elapsed > 1000000) ++s.sample_over_1ms;
@@ -6068,8 +8706,15 @@ void RealMLX5CX5Native::sample_path(bool pcie_due) {
         if (valid) {
             if (s.system_controller) {
                 publish_media_sample(s, media);
-                const bool reported = s.system_controller->setLink(physical, cx5_native::managed_media(media));
+                // An interface the system asked for and that could not be
+                // started carries nothing: the system is told the link is
+                // down for as long as that stands, whatever the cable says,
+                // so it does not show a working port. The next change of
+                // the system's intent clears it and the start is tried again.
+                const bool held = physical && s.system_activation_failed;
+                const bool reported = s.system_controller->setLink(physical && !held, cx5_native::managed_media(media));
                 setProperty("RealMLX5SystemEthernetMediaPending", !reported);
+                setProperty("RealMLX5SystemEthernetLinkHeld", held);
                 s.media_schedule.published(uptime_nanoseconds(), reported);
             }
             setProperty("RealMLX5SystemEthernetLink", physical);
@@ -6101,6 +8746,14 @@ void RealMLX5CX5Native::sample_path(bool pcie_due) {
         setProperty("RealMLX5WireCreditRxBytes", s.wire_credited.rx_bytes, 64);
         setProperty("RealMLX5WireCreditTxPackets", s.wire_credited.tx_frames, 64);
         setProperty("RealMLX5WireCreditTxBytes", s.wire_credited.tx_bytes, 64);
+        // On a virtual function the reading is its own port's in the card's
+        // switch, and RDMA's share of it is known.
+        if (s.hca.vport_counters_read) {
+            setProperty("RealMLX5VportRdmaRxPackets", s.hca.vport_rdma[0], 64);
+            setProperty("RealMLX5VportRdmaRxBytes", s.hca.vport_rdma[1], 64);
+            setProperty("RealMLX5VportRdmaTxPackets", s.hca.vport_rdma[2], 64);
+            setProperty("RealMLX5VportRdmaTxBytes", s.hca.vport_rdma[3], 64);
+        }
     }
     if (pcie_failed) {
         s.pcie_counters_refused = true;
@@ -6149,8 +8802,11 @@ void RealMLX5CX5Native::poll(OSObject *owner, IOTimerEventSource *timer) {
     // Keep the legacy path's original tick counters.
     bool sample_due = false, pcie_due = false;
     if (s.eth_system_owned) {
-        if (locked && !__atomic_load_n(&s.system_building, __ATOMIC_ACQUIRE))
-            sample_due = s.media_schedule.due(uptime_nanoseconds(), pcie_due);
+        if (locked && !__atomic_load_n(&s.system_building, __ATOMIC_ACQUIRE)) {
+            const uint64_t now = uptime_nanoseconds();
+            sample_due = s.media_schedule.due(now, pcie_due);
+            if (s.media_schedule.wire_due(now)) self->credit_wire();
+        }
     } else if (!ip) {
         pcie_due = ((++s.pcie_polls & 1) == 0);
         sample_due = true;
@@ -6216,8 +8872,13 @@ void RealMLX5CX5Native::poll(OSObject *owner, IOTimerEventSource *timer) {
             poll.mtu = s.eth_queues.ip_mtu;
             poll.budget_cap = s.eth_queues.rx_poll_policy.budget_cap;
             poll.drain_passes = s.eth_queues.rx_poll_policy.drain_passes;
-            poll.lanes = rx_count == 8 && s.eth_queues.lro_software && s.eth_queues.rx_workers == 8 &&
-                                 !s.eth_queues.rx_faulted() && !s.network.lro_raw_faulted()
+            // The published sample has eight lanes. A sixteen-queue profile
+            // adds queue i + 8 into lane i, so the totals stay whole.
+            for (auto &lane : poll.lane)
+                lane = State::LroCounts{};
+            poll.lanes = cx5_native::Hca::ethernet_profile_size(rx_count) && s.eth_queues.lro_software &&
+                                 s.eth_queues.rx_workers == rx_count && !s.eth_queues.rx_faulted() &&
+                                 !s.network.lro_raw_faulted()
                              ? 8
                              : 0;
             s.cqe_sample[0] = s.cqe_sample[1] = s.cqe_sample[2] = 0;
@@ -6229,9 +8890,13 @@ void RealMLX5CX5Native::poll(OSObject *owner, IOTimerEventSource *timer) {
                 s.cqe_sample[2] += rx.cqe_block_refused;
                 s.vlan_sample += rx.vlan_frames;
                 if (poll.lanes) {
-                    if (rx.lro_counters == &s.poll_live[i].counts)
-                        poll.lane[i] = s.poll_live[i].counts;
-                    else
+                    if (rx.lro_counters == &s.poll_live[i].counts) {
+                        // Every field is a 64-bit count.
+                        auto *to = reinterpret_cast<uint64_t *>(&poll.lane[i % 8]);
+                        const auto *from = reinterpret_cast<const uint64_t *>(&s.poll_live[i].counts);
+                        for (unsigned k = 0; k < sizeof(State::LroCounts) / sizeof(uint64_t); ++k)
+                            to[k] += from[k];
+                    } else
                         poll.lanes = 0;
                 }
                 s.rx_sample[i] = {rx.accepted,
@@ -6456,6 +9121,107 @@ void RealMLX5CX5Native::poll(OSObject *owner, IOTimerEventSource *timer) {
             self->setProperty("RealMLX5EthTxDeferredEthernet", counters.deferred_ethernet, 64);
             self->setProperty("RealMLX5EthTxDeferredVerbs", counters.deferred_verbs, 64);
             self->setProperty("RealMLX5EthTxDmaBlocked", counters.dma_blocked, 64);
+            self->setProperty("RealMLX5EthTxDirectPosts", counters.direct_posts, 64);
+            self->setProperty("RealMLX5EthTxDirectCompletions", counters.direct_completions, 64);
+            self->setProperty("RealMLX5EthTxLaneBusy", counters.lane_busy, 64);
+            self->setProperty("RealMLX5EthTxLaneAgain", counters.lane_again, 64);
+            self->setProperty("RealMLX5EthTxLaneDeferred", counters.lane_deferred, 64);
+            self->setProperty("RealMLX5EthTxSingleCopyPosts", counters.single_copy_posts, 64);
+            self->setProperty("RealMLX5EthTxNoCopyPosts", counters.no_copy_posts, 64);
+            self->setProperty("RealMLX5EthTxNoCopyUnplaced", counters.no_copy_unplaced, 64);
+            self->setProperty("RealMLX5EthTxNoCopyRefused", counters.no_copy_refused, 64);
+            self->setProperty("RealMLX5EthTxNoCopyStaged", counters.no_copy_staged, 64);
+            self->setProperty("RealMLX5EthTxNoCopyReferenced", counters.no_copy_referenced, 64);
+#if REALMLX5_DEBUG
+            {
+                char why[200];
+                const uint64_t *w = counters.no_copy_staged_why;
+                snprintf(why, sizeof why,
+                         "long=%llu pin=%llu read=%llu describe=%llu mtu=%llu single=%llu none=%llu many=%llu", w[0],
+                         w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                self->setProperty("RealMLX5EthTxNoCopyStagedWhy", why);
+            }
+#endif
+            {
+                const auto map = self->state_->send_map.counters();
+                self->setProperty("RealMLX5EthTxNoCopyMapPages", uint64_t(map.live), 32);
+                self->setProperty("RealMLX5EthTxNoCopyMapMapped", map.mapped, 64);
+#if REALMLX5_DEBUG
+                self->setProperty("RealMLX5EthTxNoCopyMapNanoseconds",
+                                  __atomic_load_n(&send_lease_ns[0], __ATOMIC_RELAXED), 64);
+                self->setProperty("RealMLX5EthTxNoCopyUnmapNanoseconds",
+                                  __atomic_load_n(&send_lease_ns[1], __ATOMIC_RELAXED), 64);
+#endif
+                self->setProperty("RealMLX5EthTxNoCopyMapPagesTotal",
+                                  __atomic_load_n(&send_lease_pages, __ATOMIC_RELAXED), 64);
+                self->setProperty("RealMLX5PoolsReused", uint64_t(self->state_->hca.ethernet_pool_reused), 32);
+                self->setProperty("RealMLX5PoolsKeptBytes", self->state_->hca.ethernet_pools_kept(), 64);
+                self->setProperty("RealMLX5EthTxNoCopyMapSends", __atomic_load_n(&send_lease_sends, __ATOMIC_RELAXED),
+                                  64);
+                self->setProperty("RealMLX5EthTxNoCopyUnmapWaiting",
+                                  uint64_t(__atomic_load_n(&send_done_waiting, __ATOMIC_RELAXED)), 32);
+                self->setProperty("RealMLX5EthTxNoCopyUnmapInline",
+                                  __atomic_load_n(&send_done_inline, __ATOMIC_RELAXED), 64);
+                self->setProperty("RealMLX5EthTxNoCopyMapRefused",
+                                  __atomic_load_n(&send_lease_refused, __ATOMIC_RELAXED), 64);
+                self->setProperty("RealMLX5EthTxNoCopyMapLive",
+                                  uint64_t(__atomic_load_n(&send_leases_live, __ATOMIC_RELAXED)), 32);
+                self->setProperty("RealMLX5EthTxNoCopyMapUnmapped", map.unmapped, 64);
+                self->setProperty("RealMLX5EthTxNoCopyMapFailed", map.map_failed, 64);
+                self->setProperty("RealMLX5EthTxNoCopyMapKeptOut", map.kept_out, 64);
+                self->setProperty("RealMLX5EthTxNoCopyMapGaveUp", map.gave_up, 64);
+            }
+#if REALMLX5_DEBUG
+            {
+                // Begun: staged, direct. Ended: done, destroyed, ring,
+                // refused, unpublished. Then packets lost for want of room.
+                static const char *const names[cx5_native::Hca::held_trace_count] = {
+                    "RealMLX5EthTxHeldBegunStaged",      "RealMLX5EthTxHeldBegunDirect",
+                    "RealMLX5EthTxHeldEndedDone",        "RealMLX5EthTxHeldEndedDestroyed",
+                    "RealMLX5EthTxHeldEndedRing",        "RealMLX5EthTxHeldEndedRefused",
+                    "RealMLX5EthTxHeldEndedUnpublished", "RealMLX5EthTxHeldOrphansLost"};
+                for (unsigned i = 0; i < cx5_native::Hca::held_trace_count; ++i)
+                    self->setProperty(
+                        names[i], __atomic_load_n(&self->state_->hca.ethernet_tx_held_trace[i], __ATOMIC_RELAXED), 64);
+            }
+#endif
+            self->setProperty("RealMLX5EthTxNoCopyHeld",
+                              uint64_t(counters.no_copy_held < 0 ? 0 : counters.no_copy_held), 64);
+            self->setProperty("RealMLX5EthTxFlowsGiven", counters.flows_given, 64);
+            self->setProperty("RealMLX5EthTxFlowsShared", counters.flows_shared, 64);
+            self->setProperty("RealMLX5EthTxPollStays", counters.poll_stays, 64);
+            self->setProperty("RealMLX5EthTxPollPasses", counters.poll_passes, 64);
+            self->setProperty("RealMLX5EthTxStopFlushed", counters.stop_flushed, 64);
+            self->setProperty("RealMLX5EthTxRefusedStopped", __atomic_load_n(&s.tx_refused_stopped, __ATOMIC_RELAXED),
+                              64);
+            self->setProperty("RealMLX5EthTxRefusedDown", s.network.out_down(), 64);
+            if (auto *controller = s.system_controller) {
+                self->setProperty("RealMLX5EthTxRefusedClosed", controller->outputClosed(), 64);
+                self->setProperty("RealMLX5EthTxRefusedGated", controller->outputGated(), 64);
+                self->setProperty("RealMLX5EthTxFullUntold", s.network.out_full_untold(), 64);
+                self->setProperty("RealMLX5EthTxHeld", controller->outputHeld(), 64);
+                self->setProperty("RealMLX5EthTxHeldSent", controller->outputHeldSent(), 64);
+            }
+            self->setProperty("RealMLX5EthTxStopFlushTimeouts", counters.stop_flush_timeouts, 64);
+            self->setProperty("RealMLX5EthTxWaits", counters.waits, 64);
+            self->setProperty("RealMLX5EthTxWaitWakes", counters.wait_wakes, 64);
+            self->setProperty("RealMLX5EthTxWaitTimeouts", counters.wait_timeouts, 64);
+            for (unsigned i = 0; i < s.tx_worker_count && i < State::tx_workers_max; ++i) {
+                // Written by the worker's own thread; a sample may straddle
+                // an increment.
+                const auto &w = s.tx_worker[i];
+                char name[48];
+                snprintf(name, sizeof(name), "RealMLX5EthTxWorker%uSignals", i);
+                self->setProperty(name, w.signals, 64);
+                snprintf(name, sizeof(name), "RealMLX5EthTxWorker%uRuns", i);
+                self->setProperty(name, w.runs, 64);
+                snprintf(name, sizeof(name), "RealMLX5EthTxWorker%uCompletions", i);
+                self->setProperty(name, w.completed, 64);
+                snprintf(name, sizeof(name), "RealMLX5EthTxWorker%uPosted", i);
+                self->setProperty(name, w.posted, 64);
+                snprintf(name, sizeof(name), "RealMLX5EthTxWorker%uDeferred", i);
+                self->setProperty(name, w.deferred, 64);
+            }
             self->setProperty("RealMLX5EthTxKickRequested", __atomic_load_n(&s.tx_kick_requested, __ATOMIC_RELAXED),
                               64);
             self->setProperty("RealMLX5EthTxKickRuns", s.tx_kick_runs, 64);
@@ -6576,6 +9342,8 @@ void RealMLX5CX5Native::poll(OSObject *owner, IOTimerEventSource *timer) {
                 self->setProperty("RealMLX5ApplePin", cx5_native::UserMemory::apple_pin());
                 self->setProperty("RealMLX5PinFailures", cx5_native::UserMemory::failures(), 32);
                 self->setProperty("RealMLX5PinFailureLast", cx5_native::UserMemory::last_failure(), 64);
+                self->setProperty("RealMLX5MapPieceLeast", cx5_native::UserMemory::piece_least(), 64);
+                self->setProperty("RealMLX5MapPieceHalved", cx5_native::UserMemory::piece_halved(), 32);
                 // 0: macOS has the port; 1, 2: a process has, and which way.
                 self->setProperty("RealMLX5PortClaim", s.eth_steering.claim_way, 32);
                 // The level the port's table is at (2, or 0 where the
@@ -6664,15 +9432,24 @@ void RealMLX5CX5Native::poll(OSObject *owner, IOTimerEventSource *timer) {
                 }
             self->setProperty("RealMLX5PageReturnRefusals", s.hca.page_return_refusals, 32);
             {
-                char text[12 * cx5_native::Hca::page_event_count + 1];
+                char text[24 * cx5_native::Hca::page_event_count + 1];
                 size_t used = 0;
                 text[0] = 0;
                 const uint32_t total = s.hca.page_event_total, shown = total < cx5_native::Hca::page_event_count
                                                                            ? total
                                                                            : cx5_native::Hca::page_event_count;
-                for (uint32_t i = total - shown; i < total && used < sizeof(text); ++i)
+                for (uint32_t i = total - shown; i < total && used < sizeof(text); ++i) {
+                    // Pages; then, for a function other than this one, its
+                    // number; then "!" where pages asked for were not given.
+                    const uint32_t slot = i % cx5_native::Hca::page_event_count;
                     used += size_t(snprintf(text + used, sizeof(text) - used, "%s%d", i == total - shown ? "" : ",",
-                                            s.hca.page_events[i % cx5_native::Hca::page_event_count]));
+                                            s.hca.page_events[slot]));
+                    if (s.hca.page_event_functions[slot] && used < sizeof(text))
+                        used += size_t(
+                            snprintf(text + used, sizeof(text) - used, "/f%u", s.hca.page_event_functions[slot]));
+                    if (s.hca.page_events[slot] > 0 && !s.hca.page_event_given[slot] && used < sizeof(text))
+                        used += size_t(snprintf(text + used, sizeof(text) - used, "!"));
+                }
                 self->setProperty("RealMLX5PageEvents", text);
             }
             self->setProperty("RealMLX5SteeringMemoryLive", s.hca.icm_live(), 64);
@@ -6818,8 +9595,31 @@ void RealMLX5CX5Native::cancel_poll() {
 // IOKit: the card is going away (unplugged, or the driver is being
 // stopped). Stop taking new work, quiesce the RDMA device and report the
 // link down; the teardown itself is in didTerminate.
+// The two ways this driver hears of its termination before its clients do:
+// asked for directly, or its provider going. The RDMA family ends the
+// processes' objects as soon as it hears, so their data calls are refused
+// and waited for here first (AppleProvider::refuse_data_calls).
+bool RealMLX5CX5Native::terminate(IOOptionBits options) {
+    // Not a second time: by then the teardown may be deleting the state.
+    const bool live =
+        !isInactive() && !__atomic_load_n(&starting_, __ATOMIC_ACQUIRE) && state_ && state_->verbs.device();
+    if (live) state_->verbs.refuse_data_calls();
+    const bool result = IOService::terminate(options);
+    if (!result && live && !isInactive() && state_) state_->verbs.admit_data_calls();
+    return result;
+}
+bool RealMLX5CX5Native::requestTerminate(IOService *provider, IOOptionBits options) {
+    const bool result = IOService::requestTerminate(provider, options);
+    if (result && !__atomic_load_n(&starting_, __ATOMIC_ACQUIRE) && state_ && state_->verbs.device())
+        state_->verbs.refuse_data_calls();
+    return result;
+}
 bool RealMLX5CX5Native::willTerminate(IOService *parent, IOOptionBits options) {
     setProperty("RealMLX5NativeStopStage", "will-terminate");
+    // start() still has the state: it sees the device gone at its next
+    // command and takes down what it made, or finishes, and didTerminate
+    // then takes the whole port down after it.
+    if (__atomic_load_n(&starting_, __ATOMIC_ACQUIRE)) return IOService::willTerminate(parent, options);
     if (state_) __atomic_store_n(&state_->poll_revoked, true, __ATOMIC_RELEASE);
     removeProperty("RealMLX5EthRxPollV2");
     if (!drain_scope()) {
@@ -6832,6 +9632,10 @@ bool RealMLX5CX5Native::willTerminate(IOService *parent, IOOptionBits options) {
     if (state_) {
         if (control_) {
             IOLockLock(control_);
+            // Going while the card is still there (the driver replaced, the
+            // port recovered): on an unplug the family ends them itself.
+            if (auto *pci = OSDynamicCast(IOPCIDevice, getProvider()))
+                if (!pci->isInactive()) remove_virtual_functions("driver stopping");
             profile_fault(*state_);
             IOLockUnlock(control_);
         } else {
@@ -6854,7 +9658,7 @@ void RealMLX5CX5Native::complete_termination(void *context, void *arg) {
     const auto options = self->deferred_options_;
     // This is a one-shot continuation, never a retry of a failed DMA
     // operation. Only drain timeouts may reach here, before any teardown.
-    while (!self->drain_scope())
+    while (__atomic_load_n(&self->starting_, __ATOMIC_ACQUIRE) || !self->drain_scope())
         IOSleep(1);
     (void)thread_call_free(static_cast<thread_call_t>(arg));
     self->deferred_parent_ = nullptr;
@@ -6872,7 +9676,8 @@ bool RealMLX5CX5Native::didTerminate(IOService *parent, IOOptionBits options, bo
     // Finish core/DMA teardown first: an exclusive-open release must never
     // hand a live HCA or an uncertain DMA address to the next driver.
     setProperty("RealMLX5NativeStopStage", "did-terminate");
-    if (!drain_scope()) {
+    const bool starting = __atomic_load_n(&starting_, __ATOMIC_ACQUIRE);
+    if (starting || !drain_scope()) {
         *defer = true;
         auto call = thread_call_allocate(complete_termination, this);
         if (!call) {
@@ -6883,7 +9688,7 @@ bool RealMLX5CX5Native::didTerminate(IOService *parent, IOOptionBits options, bo
         parent->retain();
         deferred_parent_ = parent;
         deferred_options_ = options;
-        setProperty("RealMLX5NativeStopStage", "waiting-for-owners");
+        setProperty("RealMLX5NativeStopStage", starting ? "waiting-for-start" : "waiting-for-owners");
         thread_call_enter1(call, call);
         return true;
     }
@@ -6902,6 +9707,13 @@ bool RealMLX5CX5Native::didTerminate(IOService *parent, IOOptionBits options, bo
 // which case what it owns is kept; safe to call again.
 bool RealMLX5CX5Native::cleanup() {
     if (!control_) return true;
+    // Whoever asks while start() is still running on another thread waits
+    // for it: this deletes the state start() is using. didTerminate already
+    // steps aside for a start; this is for every other way here (stop).
+    // Seen twice in a virtual machine as a fault in start() on freed state,
+    // the second time with the first way closed (2026-12-31).
+    while (__atomic_load_n(&starting_, __ATOMIC_ACQUIRE) && start_thread_ != current_thread())
+        IOSleep(1);
     // An aggregate ends before either port's queues do; the publisher that
     // also looks at it was stopped by cancel_poll.
     lag_review(true);
@@ -6923,6 +9735,9 @@ bool RealMLX5CX5Native::cleanup() {
     // 1. Withdraw ordinary service and stop both engines so no new completion
     //    or doorbell can touch the queues.
     s.network.data_path(false);
+    // Under the lock, unlike the receive helpers: the transmit kick signals
+    // a send worker with this lock held and must not find one half released.
+    teardown_tx_worker_loops();
     IOLockUnlock(control_);
     teardown_rx_worker_loops();
     IOLockLock(control_);
@@ -7036,6 +9851,10 @@ bool RealMLX5CX5Native::cleanup() {
         IOLockUnlock(control_);
         return false;
     }
+    // Before the transport closes: the mappings need its mapper to go.
+    send_map_stop();
+    network_send_drain();
+    s.hca.transport.send_pages_drain();
     // The generation is confirmed destroyed; clear Active/lanes/totals before
     // the HCA stop/close can fail.
     publish_queue_layout();
@@ -7045,10 +9864,39 @@ bool RealMLX5CX5Native::cleanup() {
         return false;
     }
     fault_stop();
+    if (state_ && state_->handoff_lock) IOSimpleLockFree(state_->handoff_lock);
+    if (state_ && state_->qp_report) IODelete(state_->qp_report, realmlx5_qp_report, REALMLX5_QP_REPORT_MAX);
+    if (state_ && state_->holder_report)
+        IODelete(state_->holder_report, realmlx5_holder_report, REALMLX5_HOLDER_REPORT_MAX);
     delete state_;
     state_ = nullptr;
     IOLockUnlock(control_);
     return true;
+}
+// The three interrupt sources, taken off the workloop and released; safe to
+// call again.
+void RealMLX5CX5Native::release_interrupts() {
+    if (interrupt_) {
+        if (workloop_) workloop_->removeEventSource(interrupt_);
+        interrupt_->disable();
+        interrupt_->release();
+        interrupt_ = nullptr;
+    }
+    if (interrupt2_) {
+        if (workloop_) workloop_->removeEventSource(interrupt2_);
+        interrupt2_->disable();
+        interrupt2_->release();
+        interrupt2_ = nullptr;
+    }
+    if (interrupt3_) {
+        if (workloop_) workloop_->removeEventSource(interrupt3_);
+        interrupt3_->disable();
+        interrupt3_->release();
+        interrupt3_ = nullptr;
+    }
+    ring_live_ = false;
+    OSSafeReleaseNULL(ring_to_);
+    OSSafeReleaseNULL(ring_name_);
 }
 void RealMLX5CX5Native::retain_failed_state() {
     // Where the stop got to, kept where it can still be read afterwards.
@@ -7076,6 +9924,7 @@ void RealMLX5CX5Native::stop(IOService *parent) {
         retain_failed_state();
     else
         setProperty("RealMLX5NativeStopStage", "stopped");
+    if (retained_) release_interrupts();
     const bool rematch = rematch_ && !retained_ && parent;
     IOService::stop(parent);
     if (rematch) {
@@ -7093,24 +9942,7 @@ void RealMLX5CX5Native::free() {
         sleep_notifier_->remove();
         sleep_notifier_ = nullptr;
     }
-    if (interrupt_) {
-        if (workloop_) workloop_->removeEventSource(interrupt_);
-        interrupt_->disable();
-        interrupt_->release();
-        interrupt_ = nullptr;
-    }
-    if (interrupt2_) {
-        if (workloop_) workloop_->removeEventSource(interrupt2_);
-        interrupt2_->disable();
-        interrupt2_->release();
-        interrupt2_ = nullptr;
-    }
-    if (interrupt3_) {
-        if (workloop_) workloop_->removeEventSource(interrupt3_);
-        interrupt3_->disable();
-        interrupt3_->release();
-        interrupt3_ = nullptr;
-    }
+    release_interrupts();
     if (tx_kick_) {
         if (workloop_) workloop_->removeEventSource(tx_kick_);
         tx_kick_->disable();

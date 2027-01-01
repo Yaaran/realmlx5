@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // ManagedCapabilities (declared in ethernet_capabilities.hpp): what the
 // Ethernet interface tells macOS it can do (checksum and segmentation
 // offload, large receive, MTU) and the steps of changing an MTU, each

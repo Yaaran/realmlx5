@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The IOKit classes of the Ethernet service: the controller and the interface
 // macOS's networking family attaches to an enN name.
 #pragma once
@@ -85,26 +86,43 @@ OSDeclareDefaultStructors(RealMLX5EthernetController) public : bool init(OSDicti
     bool txOpen() const { return (adminState() & 3) == 3; }
     void closeTx() { admin_.stopTx(); }
     bool openTxAt(uint64_t intent) { return !callbacksClosed() && !packets.stopped() && admin_.openAt(intent); }
-    bool callbacksClosed() const { return (__atomic_load_n(&callback_pins_, __ATOMIC_ACQUIRE) & 0x80000000u) != 0; }
+    bool callbacksClosed() const { return __atomic_load_n(&callbacks_closed_, __ATOMIC_SEQ_CST); }
+    // Frames from the stack freed before they reached the send path: the
+    // callbacks were closed, or the packet gate or the admin state said no.
+    uint64_t outputClosed() const { return __atomic_load_n(&output_closed_, __ATOMIC_RELAXED); }
+    uint64_t outputGated() const { return __atomic_load_n(&output_gated_, __ATOMIC_RELAXED); }
+    uint64_t output_closed_ = 0, output_gated_ = 0;
+    // Frames the stack sent while the packet gate was fenced for an MTU
+    // change. They are kept, in order and up to hold_limit, and sent when the
+    // gate opens again: freed, they are a run of data each connection has to
+    // find missing by its timers.
+    static constexpr uint32_t hold_limit = 8192;
+    bool holdPacket(mbuf_t packet, uint64_t intent);
+    void releaseHeld(bool send);
+    uint64_t outputHeld() const { return __atomic_load_n(&output_held_, __ATOMIC_RELAXED); }
+    uint64_t outputHeldSent() const { return __atomic_load_n(&output_held_sent_, __ATOMIC_RELAXED); }
+    IOSimpleLock *hold_lock_ = nullptr;
+    mbuf_t hold_head_ = nullptr, hold_tail_ = nullptr;
+    uint32_t hold_count_ = 0;
+    uint64_t output_held_ = 0, output_held_sent_ = 0;
     void revoke() {
-        __atomic_fetch_or(&callback_pins_, 0x80000000u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&callbacks_closed_, true, __ATOMIC_SEQ_CST);
         packets.close();
         admin_.close();
     }
+    // Raise, then read: revoke sets the flag and then waits for no pins.
     bool pinCallback() {
-        uint32_t value = __atomic_load_n(&callback_pins_, __ATOMIC_ACQUIRE);
-        for (;;) {
-            if (value >= 0x7fffffffu) return false;
-            if (__atomic_compare_exchange_n(&callback_pins_, &value, value + 1, false, __ATOMIC_ACQ_REL,
-                                            __ATOMIC_ACQUIRE))
-                return true;
-        }
+        const unsigned shard = cx5::PinShards::here();
+        callback_pins_.raise(shard);
+        if (!callbacksClosed()) return true;
+        callback_pins_.lower(shard);
+        return false;
     }
-    void unpinCallback() { __atomic_sub_fetch(&callback_pins_, 1, __ATOMIC_ACQ_REL); }
+    void unpinCallback() { callback_pins_.lower(); }
     bool drainCallbacks(unsigned timeout_ms) {
         revoke();
         for (unsigned i = 0;; ++i) {
-            if (__atomic_load_n(&callback_pins_, __ATOMIC_ACQUIRE) == 0x80000000u && packets.drained()) return true;
+            if (callback_pins_.idle() && packets.drained()) return true;
             if (i == timeout_ms) return false;
             IOSleep(1);
         }
@@ -137,7 +155,10 @@ private:
     IOWorkLoop *workloop_ = nullptr;
     RdmaNetwork *network_ = nullptr;
     ManagedAdminGate admin_{};
-    uint32_t callback_pins_ = 0;
+    // Callbacks in progress, each thread on its own counter, and whether
+    // new ones are refused.
+    cx5::PinShards callback_pins_;
+    bool callbacks_closed_ = false;
     bool shutdown_started_ = false;
     bool shutdown_done_ = false;
     ifnet_t pinned_ifnet_ = nullptr;

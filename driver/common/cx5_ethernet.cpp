@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The stages the Ethernet service goes through from nothing to carrying
 // traffic, their names, and why a step was refused. Declared in
 // cx5_ethernet.hpp.

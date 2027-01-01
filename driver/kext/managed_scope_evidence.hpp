@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -115,14 +116,24 @@ template <class T> struct ScopeResult {
 // separate prerequisite and this type grants no authority.
 struct BoardEvidence {
     enum class LaneProfile : uint8_t { unspecified, cx5_ordinary_four_lane_mode_a_nonplanar };
-    enum class Ownership : uint8_t { unspecified, dedicated_single_host };
+    // dedicated_single_host: both functions of a two-port card are this
+    // driver's, and the evidence of each is paired with the other's.
+    // single_function: this driver holds one function and sees no sibling of
+    // its own (a one-port card, or a function handed to a virtual machine).
+    // Only what the function says about itself is required then; what is not
+    // required, and why, is listed in managed_scope_single.hpp.
+    enum class Ownership : uint8_t { unspecified, dedicated_single_host, single_function };
     LaneProfile lane_profile = LaneProfile::unspecified;
     Ownership ownership = Ownership::unspecified;
 };
 
+inline bool single_function(const BoardEvidence &board) {
+    return board.ownership == BoardEvidence::Ownership::single_function;
+}
+
 inline bool board_known(const BoardEvidence &board) {
     return board.lane_profile == BoardEvidence::LaneProfile::cx5_ordinary_four_lane_mode_a_nonplanar &&
-           board.ownership == BoardEvidence::Ownership::dedicated_single_host;
+           (board.ownership == BoardEvidence::Ownership::dedicated_single_host || single_function(board));
 }
 
 inline bool board_equal(const BoardEvidence &a, const BoardEvidence &b) {
@@ -194,13 +205,17 @@ struct PciSharingEvidence {
     uint16_t num_vfs = 0;
     uint16_t sriov_offset = 0;
     uint16_t capability_count = 0;
+    // How many virtual functions the driver reading this made on the
+    // function itself: enabled ones in exactly that number are its own and
+    // no one else's share of the port. 0 when it made none.
+    uint16_t own_vfs = 0;
 };
 
 // Explicit three-way sharing evidence state: a failed/incomplete walk is
 // unknown; a complete terminating chain with no SR-IOV block is proven_absent;
 // a single inactive SR-IOV block is present_disabled. Contradictory or active
 // forged values are invalid and never treated as safe.
-enum class PciSharingState : uint8_t { unknown, proven_absent, present_disabled, invalid };
+enum class PciSharingState : uint8_t { unknown, proven_absent, present_disabled, invalid, present_own };
 
 struct ScopeRawInput {
     RawCommandResult caps{};
@@ -261,20 +276,32 @@ inline bool valid_location(const PciFunctionIdentity &location) {
     return location.parent_id != 0 && location.parent_upstream_id != 0 && location.vendor_id == 0x15b3u &&
            cx5::pci_device_supported(location.device_id) && location.device < 32u && location.function < 2u;
 }
+// A function held alone is not one of a pair numbered 0 and 1: it may be any
+// of a device's eight, as a card with more functions or a hypervisor numbers it.
+inline bool valid_location(const PciFunctionIdentity &location, const BoardEvidence &board) {
+    if (!single_function(board)) return valid_location(location);
+    PciFunctionIdentity as_first = location;
+    as_first.function = 0;
+    return location.function < 8u && valid_location(as_first);
+}
 
 inline PciSharingState pci_sharing_state(const PciSharingEvidence &pci) {
     if (!pci.complete) {
         if (pci.sriov_present || pci.vf_enable || pci.num_vfs != 0 || pci.sriov_offset != 0 ||
-            pci.capability_count != 0)
+            pci.capability_count != 0 || pci.own_vfs != 0)
             return PciSharingState::invalid;
         return PciSharingState::unknown;
     }
     if (pci.capability_count > 32u) return PciSharingState::invalid;
     if (!pci.sriov_present) {
-        if (pci.vf_enable || pci.num_vfs != 0 || pci.sriov_offset != 0) return PciSharingState::invalid;
+        if (pci.vf_enable || pci.num_vfs != 0 || pci.sriov_offset != 0 || pci.own_vfs != 0)
+            return PciSharingState::invalid;
         return PciSharingState::proven_absent;
     }
-    if (pci.vf_enable || pci.num_vfs != 0) return PciSharingState::invalid;
+    // Enabled virtual functions are someone else's share of the port unless
+    // they are, in number, the ones this driver made.
+    const bool own = pci.own_vfs != 0 && pci.vf_enable && pci.num_vfs == pci.own_vfs;
+    if ((pci.vf_enable || pci.num_vfs != 0 || pci.own_vfs != 0) && !own) return PciSharingState::invalid;
     if (pci.sriov_offset < 0x0100u || pci.sriov_offset > 0x0fc0u || (pci.sriov_offset & 3u) != 0u ||
         pci.capability_count == 0)
         return PciSharingState::invalid;
@@ -286,12 +313,13 @@ inline PciSharingState pci_sharing_state(const PciSharingEvidence &pci) {
         if (pci.capability_count < 2u) return PciSharingState::invalid;
         if (pci.sriov_offset < 0x0108u) return PciSharingState::invalid;
     }
-    return PciSharingState::present_disabled;
+    return own ? PciSharingState::present_own : PciSharingState::present_disabled;
 }
 
 inline bool pci_sharing_safe(const PciSharingEvidence &pci) {
     const PciSharingState state = pci_sharing_state(pci);
-    return state == PciSharingState::proven_absent || state == PciSharingState::present_disabled;
+    return state == PciSharingState::proven_absent || state == PciSharingState::present_disabled ||
+           state == PciSharingState::present_own;
 }
 
 inline bool read_bits(const uint8_t *bytes, size_t byte_count, size_t bit_offset, unsigned width, uint32_t &value) {
@@ -346,7 +374,9 @@ inline ScopeError check_command(const RawCommandResult &r, uint16_t opcode, uint
 }
 
 // Query HCA capabilities, GET_CUR (op_mod 1), full 16/4112-byte command.
-inline ScopeResult<CapsEvidence> decode_caps(const RawCommandResult &r) {
+// `alone` is the single-function case: the physical port number is evidence
+// for telling two functions' ports apart and is not required of one.
+inline ScopeResult<CapsEvidence> decode_caps(const RawCommandResult &r, bool alone = false) {
     CapsEvidence caps{};
     const ScopeError command = check_command(r, 0x0100u, 1u, 16u, 4112u, 0u);
     if (command != ScopeError::none) return {false, {}, command};
@@ -370,7 +400,7 @@ inline ScopeResult<CapsEvidence> decode_caps(const RawCommandResult &r) {
     if (caps.affiliate_nic_vport_criteria != 0u) return {false, {}, ScopeError::caps_affiliated};
     // num_ports==1 is a logical HCA constraint; native_port_num is a physical
     // port number (1 or 2 for this board), not an index bounded by num_ports.
-    if (!valid_vhca_id(caps.vhca_id) || (caps.native_port_num != 1u && caps.native_port_num != 2u))
+    if (!valid_vhca_id(caps.vhca_id) || (!alone && caps.native_port_num != 1u && caps.native_port_num != 2u))
         return {false, {}, ScopeError::caps_invalid};
     return {true, caps, ScopeError::none};
 }
@@ -597,7 +627,7 @@ inline ScopeError pci_capability_extent(ReadDword &read, uint16_t id, uint8_t ve
 
 template <class ReadDword>
 inline ScopeError walk_pci_once(ReadDword &read, uint16_t config_bytes, PciSharingEvidence &evidence,
-                                PciTranscript &transcript) {
+                                PciTranscript &transcript, uint16_t own_vfs = 0) {
     constexpr uint16_t cap_base = 0x0100u;
     constexpr uint16_t config_limit = 0x1000u;
     constexpr uint16_t id_sriov = 0x0010u;
@@ -650,8 +680,13 @@ inline ScopeError walk_pci_once(ReadDword &read, uint16_t config_bytes, PciShari
             evidence.sriov_offset = offset;
             evidence.vf_enable = (control & 1u) != 0u;
             evidence.num_vfs = uint16_t(num_vfs & 0xffffu);
-            if (evidence.vf_enable) return ScopeError::pci_vf_enabled;
-            if (evidence.num_vfs != 0u) return ScopeError::pci_vfs_active;
+            // The caller's own, by their number, are not a refusal.
+            if (own_vfs != 0u && evidence.vf_enable && evidence.num_vfs == own_vfs) {
+                evidence.own_vfs = own_vfs;
+            } else {
+                if (evidence.vf_enable) return ScopeError::pci_vf_enabled;
+                if (evidence.num_vfs != 0u) return ScopeError::pci_vfs_active;
+            }
         }
         if (raw_next == 0u) {
             evidence.complete = true;
@@ -711,6 +746,7 @@ ScopeResult<PciSharingEvidence> walk_pci_extended_capabilities(ReadDword read, u
         evidence_first.sriov_present != evidence_second.sriov_present ||
         evidence_first.vf_enable != evidence_second.vf_enable || evidence_first.num_vfs != evidence_second.num_vfs ||
         evidence_first.sriov_offset != evidence_second.sriov_offset ||
+        evidence_first.own_vfs != evidence_second.own_vfs ||
         evidence_first.capability_count != evidence_second.capability_count)
         return {false, {}, ScopeError::pci_malformed};
     return {true, evidence_second, ScopeError::none};
@@ -789,18 +825,17 @@ inline bool pmlp_modules_overlap(const PmlpEvidence &a, const PmlpEvidence &b) {
            lane_map_modules_overlap(a.rx, b.tx) || lane_map_modules_overlap(a.rx, b.rx);
 }
 
-inline ScopeError validate_caps_evidence(const CapsEvidence &caps) {
+inline ScopeError validate_caps_evidence(const CapsEvidence &caps, bool alone = false) {
     if (caps.port_type != 1u || caps.num_ports != 1u || caps.num_vhca_ports > 1u) return ScopeError::caps_unsupported;
     if (caps.affiliate_nic_vport_criteria != 0u) return ScopeError::caps_affiliated;
-    if (!valid_vhca_id(caps.vhca_id) || (caps.native_port_num != 1u && caps.native_port_num != 2u) ||
+    if (!valid_vhca_id(caps.vhca_id) || (!alone && caps.native_port_num != 1u && caps.native_port_num != 2u) ||
         caps.num_lag_ports > 15u)
         return ScopeError::caps_invalid;
     return ScopeError::none;
 }
 
 inline ScopeError validate_pci_evidence(const PciSharingEvidence &pci) {
-    const PciSharingState state = pci_sharing_state(pci);
-    if (state == PciSharingState::proven_absent || state == PciSharingState::present_disabled) return ScopeError::none;
+    if (pci_sharing_safe(pci)) return ScopeError::none;
     if (pci.complete) {
         if (pci.vf_enable) return ScopeError::pci_vf_enabled;
         if (pci.num_vfs != 0u) return ScopeError::pci_vfs_active;
@@ -812,8 +847,8 @@ inline ScopeError validate_observation(const ScopeObservation &obs) {
     if (!obs.complete) return ScopeError::pair_incomplete;
     if (!board_known(obs.board)) return ScopeError::observation_board_evidence_missing;
     if (!valid_epoch(obs.epoch)) return ScopeError::observation_epoch_invalid;
-    if (!valid_location(obs.location)) return ScopeError::observation_identity;
-    const ScopeError caps = validate_caps_evidence(obs.caps);
+    if (!valid_location(obs.location, obs.board)) return ScopeError::observation_identity;
+    const ScopeError caps = validate_caps_evidence(obs.caps, single_function(obs.board));
     if (caps != ScopeError::none) return caps;
     if (obs.vport.affiliation_criteria != 0u || obs.vport.affiliated_vhca_id != 0u) return ScopeError::vport_affiliated;
     if (obs.vport.sd_group != 0u) return ScopeError::vport_grouped;
@@ -830,10 +865,10 @@ inline ScopeError refresh_scope_observation(const ScopeRawInput &input, ScopeObs
     out = ScopeObservation{};
     if (!board_known(input.board)) return ScopeError::observation_board_evidence_missing;
     if (!valid_epoch(input.epoch)) return ScopeError::observation_epoch_invalid;
-    if (!valid_location(input.location)) return ScopeError::observation_identity;
+    if (!valid_location(input.location, input.board)) return ScopeError::observation_identity;
     const ScopeError pci = validate_pci_evidence(input.pci);
     if (pci != ScopeError::none) return pci;
-    const ScopeResult<CapsEvidence> caps = decode_caps(input.caps);
+    const ScopeResult<CapsEvidence> caps = decode_caps(input.caps, single_function(input.board));
     if (!caps.ok) return caps.error;
     const ScopeResult<VportEvidence> vport = decode_vport(input.vport, input.expected_mac);
     if (!vport.ok) return vport.error;
@@ -875,7 +910,10 @@ inline ScopeError pair_scope_observations(const ScopeObservation &a, const Attac
     const ScopeError vb = validate_observation(b);
     if (vb != ScopeError::none) return vb;
     if (!board_known(current_board)) return ScopeError::observation_board_evidence_missing;
-    if (!board_equal(a.board, current_board) || !board_equal(b.board, current_board)) return ScopeError::board_mismatch;
+    // Evidence taken for a function held alone was not held to the pair's
+    // requirements and never forms a pair.
+    if (single_function(current_board) || !board_equal(a.board, current_board) || !board_equal(b.board, current_board))
+        return ScopeError::board_mismatch;
     if (!valid_epoch(current_a) || !valid_epoch(current_b) || !epoch_equal(a.epoch, current_a) ||
         !epoch_equal(b.epoch, current_b))
         return ScopeError::stale_epoch;

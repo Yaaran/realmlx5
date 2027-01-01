@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Build a macOS installer package from the prepared candidate. Nothing is
 # installed, loaded or changed on this Mac: the result is a file.
 #
@@ -26,9 +27,10 @@ kext=local/install/RealMLX5CX5Native.kext
 # enabled, and this macOS build audited.
 /bin/bash tools/install-native.sh --check
 version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$kext/Contents/Info.plist")
-# The version people see (1.0rc); the bundle's own is in the form macOS requires (1.0fc1).
+# The version people see (1.0rc2); the bundle's own is in the form macOS requires (1.0fc2).
 shown=$(/usr/libexec/PlistBuddy -c 'Print RealMLX5Version' "$kext/Contents/Info.plist" 2>/dev/null || printf '%s' "$version")
 uuid=$(/usr/bin/dwarfdump --uuid "$kext/Contents/MacOS/RealMLX5CX5Native" | /usr/bin/awk '{print $2}')
+kext_sha=$(/usr/bin/shasum -a 256 "$kext/Contents/MacOS/RealMLX5CX5Native" | /usr/bin/awk '{print $1}')
 out=${1:-build/realmlx5-$shown.pkg}
 # One list of audited builds: the installer script's.
 builds=$(/usr/bin/sed -n 's/^case "\$(\/usr\/bin\/sw_vers -buildVersion)" in \([^)]*\)) ;;$/\1/p' tools/install-native.sh)
@@ -45,12 +47,21 @@ printf 'driver /usr/local/lib/rdma/librealmlx5\n' > "$root/etc/libibverbs.d/real
 # The one tool a user runs. The check and test programs are built too, and are
 # used from build/ in a source checkout; they are not installed.
 [ -f build/realmlx5 ] || { printf '%s\n' 'Missing build/realmlx5; build first: cmake --build build' >&2; exit 1; }
-/usr/bin/install -m 755 build/realmlx5 "$root/usr/local/libexec/realmlx5/realmlx5"
+# It goes where a shell finds it: /usr/local/bin is on the system's default
+# path (/etc/paths). Only the uninstaller is in the tool folder.
+/bin/mkdir -p "$root/usr/local/bin"
+/usr/bin/install -m 755 build/realmlx5 "$root/usr/local/bin/realmlx5"
 # The linker records the build directory's paths in the tool for a debugger;
 # the installed copy carries none. Stripping ends the linker's signature, so
 # it is signed again (ad hoc here, with the identity below when one is given).
-/usr/bin/strip -S "$root/usr/local/libexec/realmlx5/realmlx5"
-/usr/bin/codesign --force --sign - "$root/usr/local/libexec/realmlx5/realmlx5"
+/usr/bin/strip -S "$root/usr/local/bin/realmlx5"
+/usr/bin/codesign --force --sign - "$root/usr/local/bin/realmlx5"
+# Its manual page (man realmlx5) and its zsh completion, where man and zsh
+# look without being told: both are made from the tool's own command list.
+[ -f build/realmlx5.8 ] || { printf '%s\n' 'Missing build/realmlx5.8; build first: cmake --build build' >&2; exit 1; }
+/bin/mkdir -p "$root/usr/local/share/man/man8" "$root/usr/local/share/zsh/site-functions"
+/usr/bin/install -m 644 build/realmlx5.8 "$root/usr/local/share/man/man8/realmlx5.8"
+/usr/bin/install -m 644 tools/_realmlx5 "$root/usr/local/share/zsh/site-functions/_realmlx5"
 # The userspace libraries a port of DPDK or TRex links, as a Linux package of
 # rdma-core supplies libmlx5: the DevX library and the steering engine, their
 # headers and pkg-config files, in the places the compiler already looks.
@@ -66,13 +77,15 @@ printf 'prefix=/usr/local\nName: realmlx5-devx\nDescription: DevX library for a 
   > "$root/usr/local/lib/pkgconfig/realmlx5-devx.pc"
 printf 'prefix=/usr/local\nName: realmlx5-dr\nDescription: mlx5 software steering (mlx5dv_dr) for a realmlx5 port\nVersion: %s\nRequires: realmlx5-devx\nLibs: -L${prefix}/lib -lrealmlx5dr\nCflags: -I${prefix}/include\n' "$version" \
   > "$root/usr/local/lib/pkgconfig/realmlx5-dr.pc"
-/usr/bin/install -m 644 LICENSE PROVENANCE.md "$doc/"
+/usr/bin/install -m 644 LICENSE NOTICE PROVENANCE.md "$doc/"
 /usr/bin/install -m 644 lib/devx/LICENSE lib/devx/NOTICE "$doc/devx/"
 /usr/bin/install -m 644 lib/dr/PROVENANCE lib/dr/licenses/* "$doc/dr/"
+# A text file's extended attributes would be packed as a second file beside it.
+/usr/bin/xattr -cr "$doc" "$root/usr/local/share/man" "$root/usr/local/share/zsh"
 /usr/bin/codesign --verify --strict "$root/Library/Extensions/RealMLX5CX5Native.kext"
 if [ -n "${REALMLX5_SIGN_IDENTITY:-}" ]; then
   /usr/bin/codesign --force --timestamp --options runtime --sign "$REALMLX5_SIGN_IDENTITY" \
-    "$root/usr/local/libexec/realmlx5/realmlx5" "$root/usr/local/lib/rdma/librealmlx5-rdmav34.so"
+    "$root/usr/local/bin/realmlx5" "$root/usr/local/lib/rdma/librealmlx5-rdmav34.so"
 fi
 # The uninstaller is installed with the tools. It removes what the package
 # wrote and nothing else; the backups stay.
@@ -85,11 +98,15 @@ cat > "$root/usr/local/libexec/realmlx5/uninstall.sh" <<'SCRIPT'
 set -euo pipefail
 [ "$(/usr/bin/id -u)" = 0 ] || { echo 'Run with sudo.' >&2; exit 1; }
 /bin/rm -rf /Library/Extensions/RealMLX5CX5Native.kext /usr/local/lib/rdma/librealmlx5-rdmav34.so \
-            /etc/libibverbs.d/realmlx5.driver /usr/local/libexec/realmlx5 \
+            /etc/libibverbs.d/realmlx5.driver /usr/local/libexec/realmlx5 /usr/local/bin/realmlx5 \
+            /usr/local/share/man/man8/realmlx5.8 /usr/local/share/zsh/site-functions/_realmlx5 \
             /usr/local/lib/librealmlx5devx.a /usr/local/lib/librealmlx5dr.a \
             /usr/local/lib/pkgconfig/realmlx5-devx.pc /usr/local/lib/pkgconfig/realmlx5-dr.pc \
             /usr/local/include/realmlx5_devx_shim.h /usr/local/include/realmlx5_dr.h /usr/local/include/realmlx5_devx.h \
             /usr/local/share/doc/realmlx5 '/Library/Application Support/realmlx5'
+/usr/sbin/pkgutil --forget org.pancakes.realmlx5.pkg >/dev/null 2>&1 || true
+/usr/sbin/pkgutil --forget org.pancakes.realmlx5.uninstall >/dev/null 2>&1 || true
+# The names of the builds before 2026-12-31.
 /usr/sbin/pkgutil --forget org.realmlx5.cx5.pkg >/dev/null 2>&1 || true
 /usr/sbin/pkgutil --forget org.realmlx5.cx5.uninstall >/dev/null 2>&1 || true
 # macOS keeps its own copy of the extension in the auxiliary kext collection
@@ -123,7 +140,7 @@ done
 # folder: an earlier package put programs there that this one does not carry,
 # and an upgrade would leave them behind beside the new tool.
 /bin/rm -rf /Library/Extensions/MCDMACX5Native.kext /usr/local/lib/rdma/libmcdma-rdmav34.so /etc/libibverbs.d/mcdma.driver \\
-            /Library/Extensions/RealMLX5CX5Native.kext /usr/local/libexec/realmlx5
+            /Library/Extensions/RealMLX5CX5Native.kext /usr/local/libexec/realmlx5 /usr/local/bin/realmlx5
 echo "realmlx5: backup of the previous installation: \$backup"
 printf '%s\n' "\$backup" > '/Library/Application Support/realmlx5-last-backup.txt'
 SCRIPT
@@ -136,7 +153,10 @@ k=/Library/Extensions/RealMLX5CX5Native.kext
 /bin/chmod -R go-w "\$k"
 /usr/sbin/chown root:wheel /usr/local/lib/rdma/librealmlx5-rdmav34.so /etc/libibverbs.d/realmlx5.driver
 /usr/bin/codesign --verify --strict "\$k"
-[ "\$(/usr/bin/dwarfdump --uuid "\$k/Contents/MacOS/RealMLX5CX5Native" | /usr/bin/awk '{print \$2}')" = $uuid ]
+# The installed binary is the one this package was built from. Compared by
+# digest, with a program every Mac has: dwarfdump comes only with the
+# developer tools, and without them this step failed after a good install.
+[ "\$(/usr/bin/shasum -a 256 "\$k/Contents/MacOS/RealMLX5CX5Native" | /usr/bin/awk '{print \$1}')" = $kext_sha ]
 # The first load of a new build is refused until the owner approves it in
 # System Settings > Privacy & Security and restarts; that is not a failure.
 /usr/bin/kmutil load --load-style start-and-match --bundle-path "\$k" || \\
@@ -152,7 +172,7 @@ SCRIPT
 /usr/libexec/PlistBuddy -c 'Add :0:BundleIsRelocatable bool false' "$stage/components.plist"
 /bin/mkdir -p "$(dirname "$out")"
 /usr/bin/pkgbuild --root "$root" --scripts "$scripts" --component-plist "$stage/components.plist" \
-  --identifier org.realmlx5.cx5.pkg --version "$version" --install-location / --ownership recommended \
+  --identifier org.pancakes.realmlx5.pkg --version "$version" --install-location / --ownership recommended \
   "$stage/realmlx5-component.pkg" >/dev/null
 # The product archive is what opens in Installer: it adds the screens and
 # refuses another architecture or another major version of macOS before
@@ -160,7 +180,7 @@ SCRIPT
 cat > "$res/welcome.txt" <<TEXT
 realmlx5 $shown
 
-This installs the realmlx5 driver for Mellanox ConnectX cards in Ethernet mode: the kernel extension, its RDMA verbs provider, the realmlx5 tool, and the DevX and steering libraries that ports of DPDK and similar software link.
+This installs the realmlx5 driver for NVIDIA/Mellanox ConnectX cards in Ethernet mode: the kernel extension, its RDMA verbs provider, the realmlx5 tool, and the DevX and steering libraries that ports of DPDK and similar software link.
 
 First-time pre-installation instructions:
   1. Enter Recovery:
@@ -190,7 +210,7 @@ Next:
   2. Restart. The new driver runs only after the restart.
   3. Each port appears in System Settings > Network as an Ethernet service.
 
-Tool: /usr/local/libexec/realmlx5/realmlx5
+Tool: realmlx5 in Terminal (/usr/local/bin/realmlx5)
 Remove: sudo /usr/local/libexec/realmlx5/uninstall.sh in Terminal, approve the change macOS asks about, restart
 The previous installation's backup is named in /Library/Application Support/realmlx5-last-backup.txt
 TEXT
@@ -224,8 +244,8 @@ function check() {
 }
   </script>
   <choices-outline><line choice="default"/></choices-outline>
-  <choice id="default" title="realmlx5"><pkg-ref id="org.realmlx5.cx5.pkg"/></choice>
-  <pkg-ref id="org.realmlx5.cx5.pkg" version="$version">realmlx5-component.pkg</pkg-ref>
+  <choice id="default" title="realmlx5"><pkg-ref id="org.pancakes.realmlx5.pkg"/></choice>
+  <pkg-ref id="org.pancakes.realmlx5.pkg" version="$version">realmlx5-component.pkg</pkg-ref>
 </installer-gui-script>
 XML
 /usr/bin/xmllint --noout "$stage/distribution.xml"

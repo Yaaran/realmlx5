@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Original project implementation; hardware references are in PROVENANCE.md.
 // Command and queue layouts follow the public NVIDIA adapter programming model
 // and the mlx5 Ethernet data path; every field offset is asserted in tests.
@@ -175,6 +176,9 @@ public:
     enum class ReserveResult : uint8_t { ok, descriptor_full, super_full, inconsistent };
     bool reserve(uint32_t &index, uint32_t bytes);
     ReserveResult reserve_exact(uint32_t &index, uint32_t bytes);
+    // Whether reserve_exact(bytes) would succeed now, without claiming
+    // anything: what a sender that waits for room looks at.
+    bool room_for(uint32_t bytes) const;
     uint8_t *slot(uint32_t index);
     // Bytes the reserved slot can hold. A producer that copies outside the
     // lock needs this before it knows the flattened length.
@@ -268,12 +272,32 @@ public:
         stage_active_ = false;
     }
     uint32_t count() const { return count_; }
+    // A slot's bytes may live in a buffer of the owner's instead of in the
+    // ring (at least ethernet_rx_frame_limit + 1 bytes, the owner's to
+    // allocate and free). The ring only keeps the pointer. set_storage is
+    // for an empty slot; nullptr goes back to the ring's own bytes.
+    void set_storage(uint32_t slot, uint8_t *buffer) {
+        if (slot < ethernet_rx_ready_slots) storage_[slot] = buffer;
+    }
+    uint8_t *storage(uint32_t slot) const { return slot < ethernet_rx_ready_slots ? storage_[slot] : nullptr; }
+    // For the frame at the head, just before retire(): gives up the buffer
+    // its bytes are in and takes `fresh` for the slot. nullptr, and nothing
+    // changed, when the ring is empty or the head's bytes are the ring's own.
+    uint8_t *exchange_head_storage(uint8_t *fresh) {
+        if (!count_ || !fresh || !storage_[head_]) return nullptr;
+        uint8_t *old = storage_[head_];
+        storage_[head_] = fresh;
+        return old;
+    }
     // Empties the ring, adding the staged frames to `dropped`, one entry per
     // receive queue; a queue index beyond `queues` is charged to entry 0.
     void discard(uint32_t *dropped, unsigned queues);
 
 private:
     uint8_t frames_[ethernet_rx_ready_slots][ethernet_rx_frame_limit]{};
+    uint8_t *storage_[ethernet_rx_ready_slots]{};
+    uint8_t *bytes_at(uint32_t slot) { return storage_[slot] ? storage_[slot] : frames_[slot]; }
+    const uint8_t *bytes_at(uint32_t slot) const { return storage_[slot] ? storage_[slot] : frames_[slot]; }
     uint16_t lengths_[ethernet_rx_ready_slots]{};
     EthernetRxChecksum checksums_[ethernet_rx_ready_slots]{};
     uint8_t queues_[ethernet_rx_ready_slots]{};
@@ -309,15 +333,26 @@ struct EthernetPacketOps {
     // existed. A false result stages the packet with no request at all: the
     // stack's flags are never trusted without a frame to describe them.
     bool (*offload)(void *context, void *packet, EthernetTxMetadata &metadata) = nullptr;
+    // Optional: where `length` bytes of the packet from `offset` lie, as
+    // addresses the card can read, for a send that leaves them there. It
+    // returns the number of pieces written, or 0 when it cannot say (more
+    // pieces than `capacity`, memory the card has no address for). A sender
+    // that uses them keeps the packet until the card has sent it and then
+    // releases it itself; such a packet is not released by the list.
+    size_t (*pieces)(void *context, void *packet, uint64_t offset, uint32_t length, EthernetTxPiece *out,
+                     size_t capacity) = nullptr;
 };
 
 struct EthernetOutputReport {
     uint32_t packets = 0, bytes = 0, errors = 0, released = 0;
-    int error = 0; // first transmit error, 0 when every packet was accepted
+    uint32_t kept = 0; // taken by the sender, which releases them later
+    int error = 0;     // first transmit error, 0 when every packet was accepted
 };
 
 // Stages every packet in the list and releases each one exactly once,
-// whatever the transmit result. `transmit` must not sleep.
+// whatever the transmit result, except a packet the sender kept (see
+// EthernetFrameSource::keep), which the sender releases. `transmit` must
+// not sleep.
 EthernetOutputReport ethernet_output_list(const EthernetPacketOps &ops, void *packets,
                                           int (*transmit)(void *context, const EthernetFrameSource &frame,
                                                           uint16_t &bytes),
@@ -449,6 +484,11 @@ size_t encode_create_tir_indirect(uint8_t *command, size_t capacity, uint32_t tr
 // contract. Deep receive geometry uses the explicit multi-page form below.
 size_t encode_create_sq(uint8_t *command, size_t capacity, uint32_t pd, uint32_t cqn, uint32_t tisn, uint32_t uar_page,
                         uint64_t dbr, uint64_t queue_dma, unsigned log_wq_size);
+// A send queue of 2^log_wq_size 64-byte blocks over `pages` consecutive 4 KiB
+// pages at queue_dma, which must be exactly the pages the ring needs.
+size_t encode_create_sq_pages(uint8_t *command, size_t capacity, uint32_t pd, uint32_t cqn, uint32_t tisn,
+                              uint32_t uar_page, uint64_t dbr, uint64_t queue_dma, unsigned log_wq_size,
+                              unsigned pages);
 size_t encode_create_rq(uint8_t *command, size_t capacity, uint32_t pd, uint32_t cqn, uint64_t dbr, uint64_t queue_dma,
                         unsigned log_wq_size);
 // Multi-page RQ creation: `pages` must exactly cover the WQE ring, the pages
@@ -603,6 +643,51 @@ constexpr uint16_t ethernet_lso_max_blocks = 4;
 bool encode_lso_frame(uint8_t *wqe, size_t capacity, uint32_t sqn, uint16_t start_block, uint32_t lkey,
                       uint64_t frame_dma, const EthernetTxMetadata &metadata, const uint8_t *frame, uint16_t bytes,
                       uint16_t &blocks);
+// A segmented send whose payload stays where the stack put it: the headers
+// travel inline as above and the payload is `count` pieces of memory the
+// card reads itself, each a DMA address and a length, in order. `headers`
+// holds at least the first ethernet_gather_header_bytes of the frame (or all
+// of a shorter one); `bytes` is the whole frame's length. `lkey` must cover
+// every piece. The pieces must add up to exactly the TCP payload.
+// 40 at 12 blocks. A 64 KB frame in 4 KiB buffers that starts off a boundary
+// is 17 pieces; in 2 KiB buffers it is 33. On the ConnectX-7 (2026-12-28)
+// the share copied for too many pieces grew from 0 to 3 percent in an hour
+// at 22; that the stack turns to smaller buffers over a long run is the
+// supposed cause, not a measured one.
+constexpr unsigned ethernet_gather_pieces = 40;
+constexpr unsigned ethernet_gather_header_bytes = 160; // more than any L2-L4 header
+// A frame of one segment goes by its pieces from this much TCP payload on;
+// a shorter one is copied, which costs less than holding its packet.
+constexpr uint32_t ethernet_gather_single_min = 2048;
+// The two as they stand now, for every interface of the driver: settings
+// RealMLX5EthTxNoCopyPieces (1 to ethernet_gather_pieces) and
+// RealMLX5EthTxNoCopySingleMin (0: no single-segment frame goes by its
+// pieces), so that each can be measured apart without another build.
+extern uint32_t ethernet_gather_pieces_now;
+extern uint32_t ethernet_gather_single_now;
+// Such a send waiting for its queue: what the queue's owner needs to post
+// it, staged in place of the frame's bytes. `cookie` is the packet, held
+// from the moment this is staged; `generation` is the one the hold was
+// counted in (Hca::ethernet_tx_hold).
+struct EthernetTxReference {
+    void *cookie = nullptr;
+    EthernetTxMetadata metadata{};
+    uint16_t bytes = 0, headers_bytes = 0;
+    uint8_t generation = 0, count = 0;
+    uint8_t headers[ethernet_gather_header_bytes]{};
+    EthernetTxPiece pieces[ethernet_gather_pieces]{};
+};
+// 32 outstanding of 12 blocks and one padding of at most 11 fit the
+// 512-block ring.
+constexpr uint16_t ethernet_gather_max_blocks = 12;
+bool encode_lso_gather(uint8_t *wqe, size_t capacity, uint32_t sqn, uint16_t start_block, uint32_t lkey,
+                       const EthernetTxMetadata &metadata, const uint8_t *headers, uint16_t headers_bytes,
+                       uint16_t bytes, const EthernetTxPiece *pieces, unsigned count, uint16_t &blocks);
+// What that work element would be: the blocks it takes, the bytes of header
+// that go inline (the payload starts there in the frame) and the payload
+// bytes; false when the request is not one it can carry.
+bool ethernet_lso_gather_shape(const EthernetTxMetadata &metadata, const uint8_t *headers, uint16_t headers_bytes,
+                               uint16_t bytes, unsigned count, uint16_t &blocks, uint16_t &header, uint32_t &payload);
 // The payload bytes a segmented send would carry, or 0 when the request is not
 // a describable LSO frame. Used to decide between segmentation and a single
 // ordinary SEND before anything is posted.
@@ -675,17 +760,59 @@ struct EthernetCompletion {
 // INVALID. Returns false for an entry that is not yet complete.
 bool decode_ethernet_cqe(const uint8_t *cqe, uint32_t consumer, unsigned log_entries, EthernetCompletion &completion);
 
-// Receive completion compression, basic layout with checksum
-// mini-entries. The device writes one title completion whose format bits are
+// Receive completion compression. Two layouts, chosen when the CQ is made.
+//
+// Basic layout. The device writes one title completion whose format bits are
 // 3 and whose byte-count field holds the number of packets in the block,
-// then arrays of eight 8-byte mini-entries (checksum, stride, byte count).
-// A block of N packets advances the consumer by N. The first array is in the
-// slot after the title; the array for packets 8.., 16.. is in the slot the
-// consumer has reached when that packet is due. Every other field of each
-// packet's completion is the title's.
+// then arrays of eight 8-byte mini-entries. A block of N packets advances
+// the consumer by N. The first array is in the slot after the title; the
+// array for packets 8.., 16.. is in the slot the consumer has reached when
+// that packet is due. A slot is the driver's when its owner bit has the
+// consumer's phase.
+//
+// Enhanced layout (devices that report enhanced_cqe_compression). There is
+// no title slot: the last ordinary completion before a mini array is its
+// title, and that completion is a packet of its own. A slot whose format
+// bits are 3 holds one array of 1 to 7 mini-entries, the count less one in
+// the opcode bits, and advances the consumer by that count; the receive
+// counter continues from the title's. A slot is the driver's when its
+// validity byte (62) equals the low byte of the consumer's lap count; the
+// owner bit is not used.
+//
+// A mini-entry is 8 bytes: with the checksum format a 16-bit checksum, a
+// 16-bit stride index and the byte count; with the hash format the 32-bit
+// receive hash and the byte count. Every other field of each packet's
+// completion is the title's, except that with the checksum format only the
+// title's own packet keeps the title's hash: the others report none.
 constexpr unsigned ethernet_cqe_mini_per_slot = 8;
+constexpr unsigned ethernet_cqe_enhanced_mini_limit = 7;
 inline bool ethernet_cqe_compressed(uint8_t op_own) {
     return ((op_own >> 2) & 3) == 3;
+}
+enum class EthernetCqeLayout : uint8_t { none = 0, basic = 1, enhanced = 2 };
+// mini_cqe_res_format as CREATE_CQ takes it.
+enum class EthernetCqeMiniFormat : uint8_t { hash = 0, checksum = 1 };
+// What an administrator asks of the receive CQs: nothing compressed, the
+// layout the device prefers (enhanced where it reports it), or the basic
+// layout whatever else the device reports.
+constexpr uint8_t ethernet_cqe_request_off = 0;
+constexpr uint8_t ethernet_cqe_request_device = 1;
+constexpr uint8_t ethernet_cqe_request_basic = 2;
+constexpr bool ethernet_cqe_request_valid(uint64_t request) {
+    return request <= ethernet_cqe_request_basic;
+}
+// The layout a CQ is created with. Nothing without the capability.
+constexpr EthernetCqeLayout ethernet_cqe_layout_for(uint8_t request, bool capability, bool enhanced_capability) {
+    return !capability || request == ethernet_cqe_request_off              ? EthernetCqeLayout::none
+           : request == ethernet_cqe_request_device && enhanced_capability ? EthernetCqeLayout::enhanced
+                                                                           : EthernetCqeLayout::basic;
+}
+// Whether the slot at `consumer` is the driver's to read: the validity byte
+// in the enhanced layout, the owner bit otherwise. Reads one byte.
+inline bool ethernet_cqe_slot_ready(const volatile uint8_t *slot, uint32_t consumer, unsigned log_entries,
+                                    EthernetCqeLayout layout) {
+    const uint32_t lap = consumer >> log_entries;
+    return layout == EthernetCqeLayout::enhanced ? slot[62] == uint8_t(lap) : (slot[63] & 1) == (lap & 1);
 }
 struct EthernetCqeBlock {
     uint8_t title[64] = {};
@@ -693,13 +820,33 @@ struct EthernetCqeBlock {
     uint32_t left = 0; // packets of the block not yet expanded
     uint16_t wqe_counter = 0;
     uint8_t mini_index = 0;
+    EthernetCqeMiniFormat format = EthernetCqeMiniFormat::checksum;
+    // The next packet is the title's own (basic layout): it keeps the hash.
+    bool first = false;
+    // Enhanced layout. `titled`: `title` holds a title and `wqe_counter`
+    // the counter of the packet after the last one expanded from it.
+    // `title_behind`: the slot before the consumer holds an ordinary
+    // completion of this lap, which is the title of an array that follows.
+    bool titled = false;
+    bool title_behind = false;
 };
 // Starts a block from the title slot and the slot after it. Refuses a count
 // below 2 (a block needs the slot after its title) or above `limit`.
-bool ethernet_cqe_block_begin(EthernetCqeBlock &block, const uint8_t *title, const uint8_t *next_slot, uint32_t limit);
+bool ethernet_cqe_block_begin(EthernetCqeBlock &block, const uint8_t *title, const uint8_t *next_slot, uint32_t limit,
+                              EthernetCqeMiniFormat format = EthernetCqeMiniFormat::checksum);
 // Writes the full 64-byte completion for the next packet into `out`, with
 // the owner phase of `consumer`. `slot` is the CQ slot at `consumer`; it is
 // read only when a new mini array is due. Requires block.left != 0.
 void ethernet_cqe_block_next(EthernetCqeBlock &block, const uint8_t *slot, uint32_t consumer, unsigned log_entries,
                              uint8_t *out);
+// Enhanced layout: starts the array in `slot`. `title` is the ordinary
+// completion in the slot before it when that is the last thing consumed
+// (block.title_behind), or null to go on from the title of the array before.
+// Refuses an array with no title, more than seven entries, or more than
+// `limit`.
+bool ethernet_cqe_enhanced_begin(EthernetCqeBlock &block, const uint8_t *title, const uint8_t *slot, uint32_t limit,
+                                 EthernetCqeMiniFormat format = EthernetCqeMiniFormat::checksum);
+// Enhanced layout: the next packet of the array, as ethernet_cqe_block_next
+// writes it. Reads no CQ slot. Requires block.left != 0.
+void ethernet_cqe_enhanced_next(EthernetCqeBlock &block, uint32_t consumer, unsigned log_entries, uint8_t *out);
 } // namespace cx5

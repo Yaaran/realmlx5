@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The Ethernet data path's side of the card: encoders for the firmware
 // commands of its queues, receive-side scaling, flow tables and link
 // aggregation, and the transmit queue and receive ring logic. Shared by the
@@ -236,6 +237,17 @@ size_t encode_create_sq(uint8_t *command, size_t capacity, uint32_t pd, uint32_t
     if (log_wq_size > 6) return 0; // one 4 KiB page holds 64 x 64-byte WQEs
     return create_queue(command, capacity, cmd_create_sq, pd, cqn, dbr, queue_dma, log_wq_size, 6, tisn, uar_page,
                         true);
+}
+
+size_t encode_create_sq_pages(uint8_t *command, size_t capacity, uint32_t pd, uint32_t cqn, uint32_t tisn,
+                              uint32_t uar_page, uint64_t dbr, uint64_t queue_dma, unsigned log_wq_size,
+                              unsigned pages) {
+    if (tisn > 0xffffff || (uar_page && uar_page > 0xffffff)) return 0;
+    if (log_wq_size < 1 || log_wq_size > 15 || !pages) return 0;
+    const uint64_t wqe_bytes = uint64_t(1u << log_wq_size) * ethernet_wqe_bytes;
+    if (pages != unsigned((wqe_bytes + ethernet_queue_page_bytes - 1) / ethernet_queue_page_bytes)) return 0;
+    return create_queue(command, capacity, cmd_create_sq, pd, cqn, dbr, queue_dma, log_wq_size, 6, tisn, uar_page, true,
+                        pages, true);
 }
 
 size_t encode_create_rq(uint8_t *command, size_t capacity, uint32_t pd, uint32_t cqn, uint64_t dbr, uint64_t queue_dma,
@@ -747,6 +759,83 @@ bool encode_lso_frame(uint8_t *wqe, size_t capacity, uint32_t sqn, uint16_t star
     return true;
 }
 
+uint32_t ethernet_gather_pieces_now = ethernet_gather_pieces;
+uint32_t ethernet_gather_single_now = ethernet_gather_single_min;
+
+bool ethernet_lso_gather_shape(const EthernetTxMetadata &metadata, const uint8_t *headers, uint16_t headers_bytes,
+                               uint16_t bytes, unsigned count, uint16_t &blocks, uint16_t &header, uint32_t &payload) {
+    blocks = header = 0;
+    payload = 0;
+    const uint32_t most = __atomic_load_n(&ethernet_gather_pieces_now, __ATOMIC_RELAXED);
+    const uint32_t single = __atomic_load_n(&ethernet_gather_single_now, __ATOMIC_RELAXED);
+    if (!headers || !count || count > most || count > ethernet_gather_pieces) return false;
+    if (headers_bytes < (bytes < ethernet_gather_header_bytes ? bytes : ethernet_gather_header_bytes)) return false;
+    EthernetTxMetadata request = metadata;
+    if (!ethernet_tx_metadata_prepare(headers, bytes, request)) return false;
+    if (!(request.flags & ethernet_tx_lso) || !request.mss || request.protocol != 6) return false;
+    const uint32_t inline_bytes = uint32_t(request.l2) + request.l3 + request.l4;
+    if (inline_bytes > headers_bytes || request.l4_length < request.l4) return false;
+    const uint32_t tcp_payload = uint32_t(request.l4_length) - request.l4;
+    if (!tcp_payload || inline_bytes + tcp_payload > bytes) return false;
+    // One segment or less is not segmentation: it goes as an ordinary send
+    // with the same pieces, if it is long enough for that to be cheaper
+    // than copying it (the last, short frame of every large write is one).
+    if (tcp_payload <= request.mss && (!single || tcp_payload < single || bytes > ethernet_frame_limit)) return false;
+    // ctrl and Ethernet segments, the header bytes past the Ethernet
+    // segment's own two, then one data segment a piece.
+    const uint32_t ds = 2 + (inline_bytes - 2 + 15) / 16 + count;
+    const uint32_t need = (ds + 3) / 4;
+    if (ds > 63 || need > ethernet_gather_max_blocks) return false;
+    blocks = uint16_t(need);
+    header = uint16_t(inline_bytes);
+    payload = tcp_payload;
+    return true;
+}
+
+bool encode_lso_gather(uint8_t *wqe, size_t capacity, uint32_t sqn, uint16_t start_block, uint32_t lkey,
+                       const EthernetTxMetadata &metadata, const uint8_t *headers, uint16_t headers_bytes,
+                       uint16_t bytes, const EthernetTxPiece *pieces, unsigned count, uint16_t &blocks) {
+    blocks = 0;
+    if (!wqe || !pieces || !sqn || sqn > 0xffffff || !lkey) return false;
+    uint16_t shape = 0, header = 0;
+    uint32_t payload = 0;
+    if (!ethernet_lso_gather_shape(metadata, headers, headers_bytes, bytes, count, shape, header, payload))
+        return false;
+    uint64_t total = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!pieces[i].dma || !pieces[i].bytes || pieces[i].dma > UINT64_MAX - pieces[i].bytes) return false;
+        total += pieces[i].bytes;
+    }
+    if (total != payload) return false;
+    EthernetTxMetadata request = metadata;
+    if (!ethernet_tx_metadata_prepare(headers, bytes, request)) return false;
+    const uint32_t ds = 2 + (uint32_t(header) - 2 + 15) / 16 + count;
+    const uint32_t needed = ds * 16;
+    if (capacity < size_t(shape) * ethernet_wqe_bytes) return false;
+    memset(wqe, 0, size_t(shape) * ethernet_wqe_bytes);
+    // An ordinary send when the payload is one segment or less, with no
+    // segment size; the checksums are completed by the card either way.
+    const bool single = payload <= request.mss;
+    write_be32(wqe + 0, (uint32_t(start_block) << 8) | (single ? 0x0a : 0x0e)); // SEND or LSO
+    write_be32(wqe + 4, (sqn << 8) | ds);
+    wqe[11] = 0x08; // completion requested
+    if (request.flags & ethernet_tx_csum_l3) wqe[20] |= eth_wqe_csum_l3;
+    if (request.flags & ethernet_tx_csum_l4) wqe[20] |= eth_wqe_csum_l4;
+    if (!single) put16(wqe + 22, request.mss);
+    put16(wqe + 28, header);
+    wqe[30] = headers[0];
+    wqe[31] = headers[1];
+    memcpy(wqe + 32, headers + 2, header - 2);
+    uint8_t *data = wqe + needed - size_t(count) * 16;
+    for (unsigned i = 0; i < count; ++i, data += 16) {
+        write_be32(data + 0, pieces[i].bytes);
+        write_be32(data + 4, lkey);
+        write_be64(data + 8, pieces[i].dma);
+    }
+    blocks = shape;
+    return true;
+}
+
 size_t kernel_page_list(uint64_t dma, uint64_t length, uint64_t *pages, size_t capacity) {
     if (!pages || !length || (dma & 0xfff) || (length & 0xfff)) return 0;
     const uint64_t count = length >> 12;
@@ -821,7 +910,8 @@ bool decode_ethernet_cqe(const uint8_t *cqe, uint32_t consumer, unsigned log_ent
     return true;
 }
 
-bool ethernet_cqe_block_begin(EthernetCqeBlock &block, const uint8_t *title, const uint8_t *next_slot, uint32_t limit) {
+bool ethernet_cqe_block_begin(EthernetCqeBlock &block, const uint8_t *title, const uint8_t *next_slot, uint32_t limit,
+                              EthernetCqeMiniFormat format) {
     block.left = 0;
     if (!title || !next_slot) return false;
     const uint32_t count = read_be32(title + 0x2C);
@@ -830,8 +920,32 @@ bool ethernet_cqe_block_begin(EthernetCqeBlock &block, const uint8_t *title, con
     memcpy(block.minis, next_slot, 64);
     block.wqe_counter = uint16_t(read_be32(title + 0x3C) >> 16);
     block.mini_index = 0;
+    block.format = format;
+    block.first = true;
     block.left = count;
     return true;
+}
+
+// One packet's completion from the title and the current mini-entry.
+static void ethernet_cqe_expand(EthernetCqeBlock &block, bool title_hash, uint32_t consumer, unsigned log_entries,
+                                uint8_t *out) {
+    const uint8_t *mini = block.minis + size_t(block.mini_index) * 8;
+    memcpy(out, block.title, 64);
+    if (block.format == EthernetCqeMiniFormat::hash) {
+        memcpy(out + 12, mini, 4); // receive hash result
+    } else {
+        out[20] = mini[0];
+        out[21] = mini[1]; // checksum
+        // The title's hash belongs to its own packet alone.
+        if (!title_hash) memset(out + 12, 0, 5); // hash result and type
+    }
+    memcpy(out + 0x2C, mini + 4, 4);           // byte count
+    out[60] = uint8_t(block.wqe_counter >> 8); // receive counter, one per packet
+    out[61] = uint8_t(block.wqe_counter);
+    out[63] = uint8_t((block.title[63] & 0xf0) | ((consumer >> log_entries) & 1));
+    ++block.wqe_counter;
+    ++block.mini_index;
+    --block.left;
 }
 
 void ethernet_cqe_block_next(EthernetCqeBlock &block, const uint8_t *slot, uint32_t consumer, unsigned log_entries,
@@ -840,17 +954,36 @@ void ethernet_cqe_block_next(EthernetCqeBlock &block, const uint8_t *slot, uint3
         memcpy(block.minis, slot, 64);
         block.mini_index = 0;
     }
-    const uint8_t *mini = block.minis + size_t(block.mini_index) * 8;
-    memcpy(out, block.title, 64);
-    out[20] = mini[0];
-    out[21] = mini[1];                         // checksum
-    memcpy(out + 0x2C, mini + 4, 4);           // byte count
-    out[60] = uint8_t(block.wqe_counter >> 8); // receive counter, one per packet
-    out[61] = uint8_t(block.wqe_counter);
-    out[63] = uint8_t((block.title[63] & 0xf0) | ((consumer >> log_entries) & 1));
-    ++block.wqe_counter;
-    ++block.mini_index;
-    --block.left;
+    const bool first = block.first;
+    block.first = false;
+    ethernet_cqe_expand(block, first, consumer, log_entries, out);
+}
+
+bool ethernet_cqe_enhanced_begin(EthernetCqeBlock &block, const uint8_t *title, const uint8_t *slot, uint32_t limit,
+                                 EthernetCqeMiniFormat format) {
+    block.left = 0;
+    block.title_behind = false;
+    if (!slot) return false;
+    if (title) {
+        // A title is an ordinary completion; an array is never one.
+        if (ethernet_cqe_compressed(title[63])) return false;
+        memcpy(block.title, title, 64);
+        block.wqe_counter = uint16_t((read_be32(title + 0x3C) >> 16) + 1);
+        block.titled = true;
+    }
+    if (!block.titled) return false;
+    const uint32_t count = uint32_t(slot[63] >> 4) + 1;
+    if (count > ethernet_cqe_enhanced_mini_limit || count > limit) return false;
+    memcpy(block.minis, slot, 64);
+    block.mini_index = 0;
+    block.format = format;
+    block.first = false;
+    block.left = count;
+    return true;
+}
+
+void ethernet_cqe_enhanced_next(EthernetCqeBlock &block, uint32_t consumer, unsigned log_entries, uint8_t *out) {
+    ethernet_cqe_expand(block, false, consumer, log_entries, out);
 }
 
 bool EthernetTxQueue::within(uint32_t index) const {
@@ -912,6 +1045,14 @@ EthernetTxQueue::ReserveResult EthernetTxQueue::reserve_exact(uint32_t &index, u
     ++count_;
     index = next; // only a successful reservation writes the caller's index
     return ReserveResult::ok;
+}
+
+bool EthernetTxQueue::room_for(uint32_t bytes) const {
+    if (!bytes || bytes > ethernet_superpacket_limit || count_ >= ethernet_tx_queue_slots) return false;
+    const uint32_t next = (head_ + count_) % ethernet_tx_queue_slots;
+    if (resolved_[next] || lengths_[next]) return false;
+    if (bytes <= ethernet_frame_limit) return true;
+    return super_free_ != (ethernet_tx_super_slots == 32 ? ~0u : (1u << ethernet_tx_super_slots) - 1);
 }
 
 uint8_t *EthernetTxQueue::slot(uint32_t index) {
@@ -1063,7 +1204,7 @@ bool EthernetRxRing::push(const uint8_t *frame, uint16_t bytes, EthernetRxChecks
         count_ >= ethernet_rx_ready_slots)
         return false;
     const uint32_t tail = (head_ + count_) % ethernet_rx_ready_slots;
-    memcpy(frames_[tail], frame, bytes);
+    memcpy(bytes_at(tail), frame, bytes);
     lengths_[tail] = bytes;
     checksums_[tail] = checksum;
     queues_[tail] = queue;
@@ -1089,7 +1230,7 @@ bool EthernetRxRing::peek(View &view) const {
         view = View{};
         return false;
     }
-    view.data = frames_[head_];
+    view.data = bytes_at(head_);
     view.bytes = lengths_[head_];
     view.checksum = checksums_[head_];
     view.segments = segments_[head_];
@@ -1105,7 +1246,7 @@ bool EthernetRxRing::peek_offset(View &view, uint32_t offset, uint64_t &token) c
         return false;
     }
     const uint32_t slot = (head_ + offset) % ethernet_rx_ready_slots;
-    view.data = frames_[slot];
+    view.data = bytes_at(slot);
     view.bytes = lengths_[slot];
     view.checksum = checksums_[slot];
     view.segments = segments_[slot];
@@ -1123,7 +1264,7 @@ bool EthernetRxRing::begin_stage(StageToken &token, uint8_t *&frame) {
     token.ring = this;
     token.slot = tail;
     token.generation = stage_generation_;
-    frame = frames_[tail];
+    frame = bytes_at(tail);
     return true;
 }
 
@@ -1170,7 +1311,7 @@ bool EthernetRxRing::take(uint8_t *frame, size_t capacity, uint16_t &bytes, Ethe
     if (!frame || !count_ || capacity < lengths_[head_]) return false;
     stage_active_ = false;
     bytes = lengths_[head_];
-    memcpy(frame, frames_[head_], bytes);
+    memcpy(frame, bytes_at(head_), bytes);
     if (checksum) *checksum = checksums_[head_];
     if (segments) *segments = segments_[head_];
     if (queue) *queue = queues_[head_];
@@ -1186,7 +1327,16 @@ namespace {
 struct PacketSource {
     const EthernetPacketOps *ops;
     void *packet;
+    bool kept = false;
 };
+size_t packet_source_pieces(void *context, uint64_t offset, uint32_t length, EthernetTxPiece *out, size_t capacity) {
+    const auto *source = static_cast<const PacketSource *>(context);
+    if (!source || !source->ops->pieces) return 0;
+    return source->ops->pieces(source->ops->context, source->packet, offset, length, out, capacity);
+}
+void packet_source_keep(void *context) {
+    if (auto *source = static_cast<PacketSource *>(context)) source->kept = true;
+}
 size_t packet_source_read(void *context, uint64_t offset, uint8_t *destination, size_t length) {
     const auto *source = static_cast<const PacketSource *>(context);
     if (!source || !source->ops->read) return 0;
@@ -1210,6 +1360,11 @@ EthernetOutputReport ethernet_output_list(const EthernetPacketOps &ops, void *pa
         const uint32_t length = ops.length ? ops.length(ops.context, packet) : 0;
         PacketSource source{&ops, packet};
         cx5::EthernetFrameSource frame{&source, packet_source_read, length > UINT32_MAX ? UINT32_MAX : length};
+        if (ops.pieces) {
+            frame.pieces = packet_source_pieces;
+            frame.keep = packet_source_keep;
+            frame.cookie = packet;
+        }
         // The request is staged with the frame. A packet that cannot describe
         // its offload is still transmitted, as an ordinary frame with every
         // checksum final, which is what this driver did before the field.
@@ -1226,8 +1381,12 @@ EthernetOutputReport ethernet_output_list(const EthernetPacketOps &ops, void *pa
             if (!report.error) report.error = error;
             ++report.errors;
         }
-        ops.release(ops.context, packet);
-        ++report.released;
+        if (source.kept) {
+            ++report.kept;
+        } else {
+            ops.release(ops.context, packet);
+            ++report.released;
+        }
         packet = next;
     }
     return report;

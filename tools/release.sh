@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # From a checkout to an installer package, in one command: configure, build,
 # run the offline tests, make the enabled candidate and package it.
 # Installs nothing and loads nothing.

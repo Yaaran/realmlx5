@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The connection a process opens to the driver: the calls of its own firmware
 // command channel and of the settings tool, checked for who is asking and
 // for size before anything reaches the port.

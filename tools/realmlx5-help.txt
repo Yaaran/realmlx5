@@ -1,0 +1,88 @@
+  realmlx5 help                 this list; `man realmlx5` has the same
+  realmlx5 version              the tool, the driver installed and the driver loaded: version, build, and
+                                whether they are the same build (a restart is pending when they are not)
+  realmlx5 ports                the names of the ports this driver runs, one to a line
+  realmlx5 show enN             link, error correction, flow control, priorities, temperature, RoCE congestion
+  realmlx5 wol [off|magic|0xNN]  wake on LAN for every port: what the card offers and has set, or set it (root)
+  realmlx5 reg enN ID [BYTES [HEX]]  one register as the device returns it (hex; ID like 0x5004); HEX is
+                                what it is asked about, the leading bytes of the register
+  realmlx5 pause enN on|off|send|obey       pause frames for the whole link (ends per-priority flow control)
+  realmlx5 pfc enN off|P[,P...]             flow control for these priorities, 0 to 7 (ends whole-link pause)
+  realmlx5 prio enN P=TC [P=TC...]          which traffic class a priority uses
+  realmlx5 ets enN S0,S1,...,S7             default, or each traffic class's share in percent (summing to 100) or s for strict
+  realmlx5 speed enN auto|400G|200G|100G|50G|40G|25G|10G|1G   the speeds offered; the link is taken down and up
+  realmlx5 autoneg enN on|off               the link is taken down and up
+  realmlx5 fec enN auto|rs|fc|off           error correction for the speed running; the link is taken down and up
+  realmlx5 link enN down|up                 the port's administrative state
+  realmlx5 cc enN rp|np P on|off            RoCE congestion control for a priority: reaction or notification point
+  realmlx5 pin driver|apple                 who wires and maps memory registered with ibv_reg_mr from now on
+  realmlx5 odp [enN]                        what the card says it could do with memory that is not pinned
+  realmlx5 odp above MiB|all | budget MiB   page registrations of that size or more (0: only when asked); how
+                                            much of paged registrations stays mapped at once (root; both now)
+  realmlx5 odp table MiB                    host memory for the card's tables of paged registrations: 2 GiB of them a MiB (root)
+  realmlx5 odp chunk MiB | odp ahead MiB    chunk size of paged registrations made from now on (1 to 256, a power of two);
+                                            how far ahead of faults walking forward chunks are mapped, 0 for never (root)
+  realmlx5 odp prefault on|off | odp log    map a paged registration when it is made (root); the last chunks mapped
+  realmlx5 odp on|off                       switch the card's paging capabilities on at each port's next start (root);
+                                            nothing is paged yet
+  realmlx5 dcqcn [enN]                      the card's RoCE congestion settings (DCQCN): how it notifies a sender
+                                            (np) and how it slows and recovers when notified (rp)
+  realmlx5 dcqcn enN np|rp NAME=VALUE ...   change them, for queue pairs made from then on at least; forgotten when the
+                                            driver next starts or the port is recovered (the personality value
+                                            RealMLX5CnpIntervalMicroseconds sets np's interval at every start)
+  realmlx5 recover                          each port: quarantined or not, what faulted and when, recoveries so far
+  realmlx5 recover enN                      reset that port's function and start it again (its open queue pairs and
+                                            channels die; the other port keeps running). For a quarantined port.
+  realmlx5 recover auto on|off              have the driver do that by itself when a port is quarantined (at most
+                                            three times between restarts); off when the driver starts
+  realmlx5 set [--interface enN] [KEY VALUE | --queues | --rx-prep]
+                                            the driver's registry settings (realmlx5_set.c has the list)
+  realmlx5 stats [enN] [--all]              per-queue counts of the system's own traffic, and what the driver
+                                            credited to the interface for traffic that bypasses the system
+  realmlx5 caps enN TYPE [max] [steering]  one page of the card's capabilities as hex, by the card's own type
+                                            number (0 general, 1 Ethernet offloads, 4 RoCE, 7 NIC flow tables);
+                                            as set now, or with max as far as it could be set; with steering,
+                                            as a connection that asked for steering sees it
+  realmlx5 bond [-n] up SAVEFILE NAME MTU ADDR/MASK[,ADDR/MASK] enA enB | down SAVEFILE
+                                            a link aggregate in the system's network configuration (bondcfg.c)
+  realmlx5 check [--require-gid] [--provider PATH]
+                                            what Apple's RDMA library sees of the card: devices, port states,
+                                            addresses; with --require-gid, fails unless a port is active with a
+                                            RoCE v2 address (validation/mac/cx5_native_check.c)
+  realmlx5 hairpin IN OUT MATCH... [ACTION...]   forwarding inside the card (lib/dr/tools/hairpin.c)
+  realmlx5 rdma [SECONDS [COUNT]]           how fast RDMA, and everything, moves in and out of each function
+                                            whose port the card counts for this driver, every SECONDS (2).
+                                            Counted at the card: what arrives and is dropped or sent again
+                                            is in it, so it can exceed what the applications received
+  realmlx5 rdma qp [SECONDS [COUNT]]        every RDMA queue pair: the process that made it, its peer, state, and how
+                                            fast its owner moved data through it, again every SECONDS (2) until
+                                            interrupted or COUNT tables are shown
+  realmlx5 rdma procs                       every process holding a port's RDMA device: what it has made (protection
+                                            domains, queues, queue pairs, memory registrations) and how much
+                                            memory its registrations keep wired
+  realmlx5 sriov [enN]                      whether a port's function could have virtual functions: what
+                                            firmware offers, the card's stored configuration (read, never
+                                            written), the PCI capability. Reads only; enables nothing.
+  (the rest of sriov needs the SR-IOV build of the driver)
+  realmlx5 sriov list                       the virtual functions made: number, PCI function, owner, address,
+                                            port state, and the interface of one this driver runs
+  realmlx5 sriov create enN COUNT [OWNER...] [vectors=N]
+                                            make COUNT (1 to 6) on the card whose first port is enN, with the
+                                            card's switch forwarding to each by address. OWNER, one for each
+                                            (the last repeats; host when none): host, this Mac, as another
+                                            interface; guest, a virtual machine, through the driver that
+                                            passes it there; reserved, nobody. vectors=N: interrupt vectors each asks for (2
+                                            to 8; 3 unless set; fewer are given when the port's pool is
+                                            short), or 0 for none: polled queues only (DPDK), no interface
+  realmlx5 sriov remove enN                 take them all away again
+  realmlx5 sriov mac enN VF aa:bb:cc:dd:ee:ff
+                                            virtual function VF's address (its driver reads it at its next start)
+  realmlx5 sriov link enN VF up|down|auto   its port in the card's switch: auto follows the wire
+  realmlx5 sriov vlan enN VF ID|off [PRIORITY]   a VLAN the switch puts on all it sends and takes off what it gets
+  realmlx5 sriov spoofcheck enN VF on|off   only frames sent from its own address are passed (off unless asked)
+  realmlx5 sriov rate enN VF MBIT|off [SHARE]   the most it may send, and its weight when several contend;
+                                            only where the card's switch has a scheduler (the report says)
+
+Reading needs an administrator's account; changing needs root. The
+changes last until the driver next starts: nothing is stored on the card.
+The driver lets through only the registers on its list.

@@ -412,6 +412,45 @@ int main(void) {
     IOObjectRelease(service);
     IOObjectRelease(it);
 
+    /* set --boot: start settings kept in the non-volatile variables. */
+    {
+        char *show[] = {"realmlx5-set", "--boot"};
+        char *set[] = {"realmlx5-set", "--boot", "RealMLX5SriovVfs", "2"};
+        char *much[] = {"realmlx5-set", "--boot", "RealMLX5SriovVfs", "7"};
+        char *word[] = {"realmlx5-set", "--boot", "RealMLX5SriovVfVectors", "3x"};
+        char *other[] = {"realmlx5-set", "--boot", "RealMLX5EthChannels", "2"};
+        char *one[] = {"realmlx5-set", "--boot", "RealMLX5SriovVfs"};
+        char *clear[] = {"realmlx5-set", "--boot", "RealMLX5SriovVfs", "default"};
+        check(run_cli(2, show) == 0 && strstr(out, "RealMLX5SriovVfs: not set") &&
+                  strstr(out, "RealMLX5SriovPfVectors: not set"),
+              "boot settings start unset");
+        check(run_cli(4, much) == 2 && run_cli(4, word) == 2 && run_cli(4, other) == 2,
+              "boot settings refuse a value out of range, not a number, or another key");
+        check(run_cli(2, show) == 0 && strstr(out, "RealMLX5SriovVfs: not set"), "a refused value is not kept");
+        check(run_cli(4, set) == 0 && strstr(out, "RealMLX5SriovVfs: 2 from the next restart"), "boot setting kept");
+        check(run_cli(3, one) == 0 && strstr(out, "RealMLX5SriovVfs: 2") && !strstr(out, "VfVectors"),
+              "one boot setting shown");
+        check(run_cli(4, clear) == 0 && run_cli(4, clear) == 0 && run_cli(3, one) == 0 && strstr(out, "not set"),
+              "boot setting cleared, twice without complaint");
+        /* The one that is text: the arguments of `realmlx5 sriov create`. */
+        char *make[] = {"realmlx5-set", "--boot", "RealMLX5SriovAtStart", "6", "guest"};
+        char *quoted[] = {"realmlx5-set", "--boot", "RealMLX5SriovAtStart", "4 host guest"};
+        char *many[] = {"realmlx5-set", "--boot", "RealMLX5SriovAtStart", "7", "kext"};
+        char *what[] = {"realmlx5-set", "--boot", "RealMLX5SriovAtStart", "2", "vm"};
+        char *shown[] = {"realmlx5-set", "--boot", "RealMLX5SriovAtStart"};
+        char *gone[] = {"realmlx5-set", "--boot", "RealMLX5SriovAtStart", "default"};
+        char *long_number[] = {"realmlx5-set", "--boot", "RealMLX5SriovVfs", "2", "3"};
+        check(run_cli(5, many) == 2 && run_cli(5, what) == 2 && run_cli(5, long_number) == 2,
+              "virtual functions at start: a count or an owner that is none is refused");
+        check(run_cli(3, shown) == 0 && strstr(out, "RealMLX5SriovAtStart: not set"), "and nothing is kept of it");
+        check(run_cli(5, make) == 0 && strstr(out, "RealMLX5SriovAtStart: 6 guest from the next restart"),
+              "virtual functions at start kept from separate words");
+        check(run_cli(4, quoted) == 0 && run_cli(3, shown) == 0 && strstr(out, "RealMLX5SriovAtStart: 4 host guest"),
+              "and from one quoted argument");
+        check(run_cli(4, gone) == 0 && run_cli(3, shown) == 0 && strstr(out, "not set"),
+              "virtual functions at start cleared");
+    }
+
     check(!g_fake_error, "fake registry saw no handle misuse");
     printf(failures == 0 ? "ALL PASS\n" : "%d FAILURES\n", failures);
     return failures == 0 ? 0 : 1;

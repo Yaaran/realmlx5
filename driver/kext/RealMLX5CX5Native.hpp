@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // RealMLX5CX5Native: the IOKit service that owns one PCI function of the card,
 // and what it holds: the transport, the card model, the RDMA provider and
 // the Ethernet service.
@@ -17,6 +18,8 @@ class RealMLX5CX5Native : public IOService {
 OSDeclareDefaultStructors(RealMLX5CX5Native) public : bool start(IOService *) override;
     void stop(IOService *) override;
     void free() override;
+    bool terminate(IOOptionBits options = 0) override;
+    bool requestTerminate(IOService *, IOOptionBits) override;
     bool willTerminate(IOService *, IOOptionBits) override;
     bool didTerminate(IOService *, IOOptionBits, bool *) override;
     IOWorkLoop *getWorkLoop() const override;
@@ -25,6 +28,9 @@ OSDeclareDefaultStructors(RealMLX5CX5Native) public : bool start(IOService *) ov
     // the device at once, RealMLX5RelaxedOrdering to later registrations and
     // RealMLX5AckRequestEveryPacket to later connections. No reinstall needed.
     IOReturn setProperties(OSObject *properties) override;
+    // What setProperties does once the caller is known to be root; the
+    // driver's own start uses it for the virtual functions made at start.
+    IOReturn apply_settings(OSObject *properties);
     // A root process may open a command channel of its own on the port
     // (RealMLX5UserClient). These four are that client's calls; each returns
     // an AppleProvider::UserStatus. They are refused once the port is being
@@ -117,6 +123,13 @@ private:
     // provider locks it contains. Order: control_ before command/provider.
     IOLock *control_ = nullptr;
     bool tearing_down_ = false;
+    // True for as long as start() runs. A provider can be terminated while
+    // its client is still starting, and IOKit then calls willTerminate and
+    // didTerminate on another thread while start() waits for the card.
+    bool starting_ = false;
+    // The thread start() is running on, so that its own failure path may
+    // take down what it made while every other thread waits for it.
+    thread_t start_thread_ = nullptr;
     IOTimerEventSource *timer_ = nullptr;
     bool timer_attached_ = false, retained_ = false;
     // MSI-X: one vector drives the Ethernet event queue. Without a vector the
@@ -128,6 +141,16 @@ private:
     // Third MSI-X source: RDMA completion events only.
     IOInterruptEventSource *interrupt3_ = nullptr;
     bool three_vectors_ = false;
+    bool one_vector_ = false; // both Ethernet event queues on vector 0
+    // RDMA completion events arrive on the one interrupt Ethernet has.
+    bool completion_shared_ = false;
+    // In a virtual machine: the IOMMU driver that is told of each interrupt,
+    // for its doorbell between machines, while it answers the call.
+    IOService *ring_to_ = nullptr;
+    const OSSymbol *ring_name_ = nullptr;
+    bool ring_live_ = false;
+    // Vectors granted beyond those three, for receive channels.
+    unsigned channel_vectors_ = 0;
     // Software-LRO only: a coalescing software interrupt source that retries
     // a pending TX pump after the last output-side try-lock deferral. It has
     // no provider/vector, never runs RX/delivery, and is released only after
@@ -141,6 +164,15 @@ private:
     static void tx_kick_action(OSObject *, IOInterruptEventSource *, int);
     void request_tx_kick();
     void ensure_tx_kick(bool software);
+    // Send workers: threads that take send completions and post staged
+    // frames for a group of send queues, so that neither waits behind the
+    // receive work of the workloop. Made after the Ethernet engine starts
+    // and ended, joined, before it stops, at the same places as the receive
+    // helpers.
+    static void tx_worker_action(OSObject *, IOInterruptEventSource *, int);
+    void setup_tx_worker_loops();
+    void teardown_tx_worker_loops();
+    bool signal_tx_workers();
     bool interrupt_mode_ = false;
     // Written by the workloop during cancellation and read by registry
     // controls under control_; the atomic flag makes both accesses defined.
@@ -148,14 +180,22 @@ private:
     static void poll(OSObject *, IOTimerEventSource *);
     static void interrupt_action(OSObject *, IOInterruptEventSource *, int);
     static void completion_action(OSObject *, IOInterruptEventSource *, int);
+    void completion_pass();
+    void ethernet_interrupts_off();
     // Port/GID/PCIe sampling on the packet timer's slow cadence. Every lock is
     // try-only and the data lock is released around the firmware command, so a
     // busy RDMA client skips a sample instead of stalling the tick.
     void sample_path(bool pcie_due);
+    void credit_wire();
     static IOReturn cancel(OSObject *, void *, void *, void *, void *);
     void cancel_poll();
     bool cleanup();
     void retain_failed_state();
+    void release_interrupts();
+    bool no_vectors_ = false; // a virtual function told to ask for no interrupt vectors
+    // Virtual functions this function made are taken away before it is
+    // reset or goes (SR-IOV build; nothing otherwise). Caller holds control_.
+    void remove_virtual_functions(const char *why);
     // Recovery from quarantine without a restart: reset this function,
     // let the unplug path release everything, and have the system start a
     // driver on the function again. Asked for through the registry
@@ -164,6 +204,9 @@ private:
     void publish_congestion(State &);
     static void rematch_call(void *, void *);
     static void auto_recover_call(void *, void *);
+    static void at_start_call(void *, void *);
+    // The CREATE command of the setting RealMLX5SriovAtStart, 0 for none.
+    uint64_t at_start_command_ = 0;
     static void fault_call(void *, void *);
     void fault_stop();
     bool fault_busy_ = false, fault_closed_ = false;
@@ -186,6 +229,20 @@ private:
     // BSD data-path trampolines. The functions themselves take no control_
     // lock; the transmit and service paths use the provider's data lock only.
     static int network_transmit(void *, const cx5::EthernetFrameSource &, uint16_t &);
+    static bool network_send_address(void *, uint64_t physical, uint32_t bytes, uint64_t &dma);
+    static bool network_send_map(void *, void *packet, const uint64_t *pages, uint32_t count, uint64_t *dma);
+    static void network_send_drain();
+    static void network_send_forget(void *packet);
+    static void network_send_release(void *packet);
+    // The mappings a send without a copy reads the stack's pages through
+    // (cx5::SendMap), kept by a call of its own ten times a second.
+    static void send_map_call(void *owner, void *call);
+    void send_map_start();
+    void send_map_stop();
+    static bool send_map_shed(void *owner);
+    bool send_map_run_ = false;
+    uint32_t send_map_inside_ = 0;
+    void *send_map_thread_ = nullptr;
     static bool network_link(void *);
     static void network_service(void *);
     static bool network_multicast(void *, const uint8_t mac[6], bool join);
@@ -195,12 +252,16 @@ private:
     // private lock and the HCA shard poll; the parent owns signalling, its own
     // shard, and join-or-takeover.
     static void rx_worker_action(OSObject *, IOInterruptEventSource *, int);
+    // A receive channel's interrupt, on that channel's own thread.
+    static void rx_channel_action(OSObject *, IOInterruptEventSource *, int);
+    static bool tx_handoff(void *, unsigned);
     unsigned rx_worker_index(IOInterruptEventSource *) const;
     uint64_t rx_worker_tid(IOWorkLoop *loop) const;
     bool setup_rx_worker_loops(unsigned count);
     void teardown_rx_worker_loops();
     bool signal_rx_worker(unsigned worker);
     unsigned poll_rx_shard(State &state, unsigned worker, bool takeover);
+    unsigned run_rx_ticket(State &state, unsigned worker, unsigned source);
     bool join_or_takeover_rx_worker(State &state, unsigned worker);
     unsigned service_rx_worker_tickets(State &state);
     bool service_rx_queues(State &state, unsigned &consumed);

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Hardware check for the per-context object limits. Creates one protection
  * domain and then the requested number of completion queues, RC queue pairs
  * and 16 KiB memory regions on one device, reports how far each kind got and

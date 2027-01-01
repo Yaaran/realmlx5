@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // clang-format off
 // Not formatted: the offline fixtures in tests/fixtures/managed_multicast and
 // tests/fixtures/managed_stats lift code out of this file by its exact lines.
@@ -20,6 +21,7 @@ extern "C" {
 #include <sys/kpi_mbuf.h>
 #include <sys/sockio.h>
 #include <string.h>
+#include "rx_loan_pool.hpp"
 
 namespace cx5_native {
 namespace { constexpr uint32_t lro_offload_mask=IFNET_LRO|IFNET_LRO_NUM_SEG; }
@@ -42,8 +44,82 @@ size_t RdmaNetwork::packet_read(void *,void *packet,uint64_t offset,uint8_t *des
     return mbuf_copydata(mbuf,size_t(offset),length,destination)==0 ? length : 0;
 }
 
-void RdmaNetwork::packet_release(void *,void *packet) {
+void RdmaNetwork::packet_release(void *context,void *packet) {
+    auto *self=static_cast<RdmaNetwork *>(context);
+    if (self && self->path_.send_forget) self->path_.send_forget(packet);
     mbuf_freem(static_cast<mbuf_t>(packet));
+}
+
+// Where a run of the packet's bytes lies, for the card to read it there:
+// each buffer of the chain, cut at page ends (two pages that follow each
+// other for the kernel need not for the card) and joined again where the
+// card's addresses do follow.
+size_t RdmaNetwork::packet_pieces(void *context,void *packet,uint64_t offset,uint32_t length,
+                                  cx5::EthernetTxPiece *out,size_t capacity) {
+    auto *self=static_cast<RdmaNetwork *>(context);
+    if (!self || !self->path_.send_address || !packet || !out || !capacity || !length) return 0;
+    // Behind an IOMMU a page has an address only once it is mapped. The
+    // pages of this packet are mapped here in one call and stay mapped
+    // until it is freed: a page cannot leave the stack while a packet
+    // that holds it lives. First the runs and their pages, then the
+    // mapping, then the pieces.
+    constexpr uint32_t most=48;
+    struct Run { uint64_t physical; uint32_t bytes; uint32_t page; } runs[most];
+    uint64_t pages[most],addresses[most];
+    uint32_t run_count=0,page_count=0;
+    bool mapped=false;
+    for (mbuf_t m=static_cast<mbuf_t>(packet);m && length;m=mbuf_next(m)) {
+        const size_t have=mbuf_len(m);
+        if (offset>=have) { offset-=have; continue; }
+        auto *data=static_cast<uint8_t *>(mbuf_data(m));
+        if (!data) return 0;
+        data+=offset;
+        size_t left=have-size_t(offset);
+        offset=0;
+        if (left>length) left=length;
+        while (left) {
+            const size_t to_page_end=PAGE_SIZE-(uintptr_t(data)&PAGE_MASK);
+            const uint32_t run=uint32_t(left<to_page_end ? left : to_page_end);
+            const addr64_t physical=mbuf_data_to_physical(data);
+            if (!physical || run_count==most) return 0;
+            uint64_t dma=0;
+            if (!mapped && self->path_.send_address(self->path_.context,physical,run,dma) && dma) {
+                // No IOMMU: the address is known at once.
+                runs[run_count++]=Run{dma,run,UINT32_MAX};
+            } else {
+                if (!self->path_.send_map || !self->path_.send_forget) return 0;
+                // Mixed answers within one packet do not happen; refuse.
+                if (!mapped && run_count) return 0;
+                mapped=true;
+                const uint64_t base=physical&~uint64_t(PAGE_MASK);
+                if (!page_count || pages[page_count-1]!=base) {
+                    if (page_count==most) return 0;
+                    pages[page_count++]=base;
+                }
+                runs[run_count++]=Run{physical,run,page_count-1};
+            }
+            data+=run; left-=run; length-=run;
+        }
+    }
+    if (length) return 0;
+    if (mapped) {
+        self->path_.send_forget(packet);
+        if (!self->path_.send_map(self->path_.context,packet,pages,page_count,addresses)) return 0;
+    }
+    size_t count=0;
+    for (uint32_t i=0;i<run_count;++i) {
+        const uint64_t dma=mapped ? addresses[runs[i].page]+(runs[i].physical&PAGE_MASK) : runs[i].physical;
+        if (count && out[count-1].dma+out[count-1].bytes==dma) {
+            out[count-1].bytes+=runs[i].bytes;
+        } else {
+            if (count==capacity) {
+                if (mapped) self->path_.send_forget(packet);
+                return 0;
+            }
+            out[count++]=cx5::EthernetTxPiece{dma,runs[i].bytes};
+        }
+    }
+    return count;
 }
 
 bool RdmaNetwork::packet_offload(void *,void *packet,cx5::EthernetTxMetadata &metadata) {
@@ -683,6 +759,8 @@ bool RdmaNetwork::attachManaged(ifnet_t interface,const uint8_t mac[6],
         return false;
     }
     interface_=interface;
+    rx_credit_votes_=0;
+    __atomic_store_n(&rx_credit_mode_,rx_credit_learning,__ATOMIC_RELEASE);
     capabilities_=capabilities;
     capabilities_epoch_=epoch;
     capabilities_generation_=generation;
@@ -760,13 +838,19 @@ errno_t RdmaNetwork::outputManaged(mbuf_t packets) {
     if (!packets) return 0;
     if (!managed_ || !data_path() ||
         !__atomic_load_n(&if_up_,__ATOMIC_ACQUIRE) || !path_.transmit) {
+        // What the stack loses while the interface is not up: it is told
+        // ENETDOWN and has to find out the frames are gone by its timers.
+        uint64_t lost=0;
+        for (mbuf_t p=packets;p;p=mbuf_nextpkt(p)) ++lost;
+        __atomic_add_fetch(&out_down_,lost,__ATOMIC_RELAXED);
         mbuf_freem_list(packets);
         ++statistics_.out_errors;
         if (managed_ && interface_) ifnet_stat_increment_out(interface_,0,0,1);
         return ENETDOWN;
     }
-    const cx5::EthernetPacketOps ops{nullptr,packet_next,packet_length,
-                                     packet_read,packet_release,packet_offload};
+    const cx5::EthernetPacketOps ops{this,packet_next,packet_length,
+                                     packet_read,packet_release,packet_offload,
+                                     path_.send_address ? packet_pieces : nullptr};
     const auto report=cx5::ethernet_output_list(ops,packets,
         [](void *context,const cx5::EthernetFrameSource &frame,uint16_t &bytes) {
             auto *owner=static_cast<RdmaNetwork *>(context);
@@ -776,6 +860,14 @@ errno_t RdmaNetwork::outputManaged(mbuf_t packets) {
     if (report.errors && interface_)
         ifnet_stat_increment_out(interface_,0,0,report.errors);
     if (path_.service) path_.service(path_.context);
+    // A frame refused for want of room, told to the stack, makes TCP cut the
+    // connection's window to one segment, and in a list of several it leaves
+    // a hole the stack does not know of in front of frames that were sent.
+    // Untold, it is a lost frame like any other, which TCP repairs at speed.
+    if (report.error==ENOBUFS && __atomic_load_n(&out_full_quiet_,__ATOMIC_RELAXED)) {
+        __atomic_add_fetch(&out_full_untold_,1,__ATOMIC_RELAXED);
+        return 0;
+    }
     return report.error;
 }
 
@@ -805,11 +897,22 @@ namespace {
 // Exact-build raw path (owner override, lab only). The unexported LRO KPIs
 // sit at fixed distances below the exported mbuf_set_csum_performed in the
 // same __TEXT_EXEC region. Default off; the guard must pass before a call.
-constexpr uintptr_t lro_set_delta=0x68, lro_get_delta=0xa4;
-const uint8_t lro_set_prologue[16]={0x5f,0x24,0x03,0xd5,0xe0,0x00,0x00,0xb4,
-                                    0x3f,0x04,0x00,0x71,0xa0,0x00,0x00,0x54};
-const uint8_t lro_get_prologue[16]={0x5f,0x24,0x03,0xd5,0x60,0x00,0x00,0xb4,
-                                    0x08,0x3c,0x40,0x79,0x68,0x00,0x08,0x37};
+// Two layouts are known, both read from the 26C91 Kernel Debug Kit: the
+// kernel a Mac runs, and the one Apple's virtual machines run (VMAPPLE),
+// whose functions have no landing instruction and so sit closer and start
+// one instruction later.
+struct LroSites {
+    uintptr_t set_delta, get_delta;
+    uint8_t set_prologue[16], get_prologue[16];
+};
+const LroSites lro_sites[]={
+    {0x68,0xa4,
+     {0x5f,0x24,0x03,0xd5,0xe0,0x00,0x00,0xb4,0x3f,0x04,0x00,0x71,0xa0,0x00,0x00,0x54},
+     {0x5f,0x24,0x03,0xd5,0x60,0x00,0x00,0xb4,0x08,0x3c,0x40,0x79,0x68,0x00,0x08,0x37}},
+    {0x60,0x98,
+     {0xe0,0x00,0x00,0xb4,0x3f,0x04,0x00,0x71,0xa0,0x00,0x00,0x54,0x82,0x00,0x00,0x35},
+     {0x60,0x00,0x00,0xb4,0x08,0x3c,0x40,0x79,0x68,0x00,0x08,0x37,0xc0,0x02,0x80,0x52}},
+};
 }
 
 bool RdmaNetwork::lro_raw_guard() {
@@ -817,27 +920,36 @@ bool RdmaNetwork::lro_raw_guard() {
     // deltas and the instruction prologues guard the call.
     const uintptr_t anchor=reinterpret_cast<uintptr_t>(ptrauth_strip(
         reinterpret_cast<void *>(&mbuf_set_csum_performed),ptrauth_key_function_pointer));
-    uintptr_t setter=0,getter=0;
-    if (!cx5::ethernet_lro_raw_sites(anchor,lro_set_delta,lro_get_delta,setter,getter) ||
-        !cx5::ethernet_lro_prologue_matches(reinterpret_cast<const uint8_t *>(setter),
-                                            lro_set_prologue) ||
-        !cx5::ethernet_lro_prologue_matches(reinterpret_cast<const uint8_t *>(getter),
-                                            lro_get_prologue)) {
-        // A failed guard must not leave earlier sites usable.
-        lro_raw_set_=lro_raw_get_=0;
-        return false;
+    for (const LroSites &sites : lro_sites) {
+        uintptr_t setter=0,getter=0;
+        if (cx5::ethernet_lro_raw_sites(anchor,sites.set_delta,sites.get_delta,setter,getter) &&
+            cx5::ethernet_lro_prologue_matches(reinterpret_cast<const uint8_t *>(setter),
+                                               sites.set_prologue) &&
+            cx5::ethernet_lro_prologue_matches(reinterpret_cast<const uint8_t *>(getter),
+                                               sites.get_prologue)) {
+            lro_raw_set_=setter; lro_raw_get_=getter;
+            return true;
+        }
     }
-    lro_raw_set_=setter; lro_raw_get_=getter;
-    return true;
+    // A failed guard must not leave earlier sites usable.
+    lro_raw_set_=lro_raw_get_=0;
+    return false;
 }
 
 bool RdmaNetwork::lro_raw_request(bool enable) {
     if (enable) {
-        if (lro_raw_faulted_ || !lro_raw_guard()) {
+        if (lro_raw_faulted_) {
             lro_raw_requested_=false;
+            lro_passthrough_=false;
             lro_raw_set_=lro_raw_get_=0;
             return false;
         }
+        // The two functions are not where this kernel build is known to keep
+        // them: nothing is called. Receive still runs, with every frame
+        // delivered alone (the driver is told through lro_passthrough() to
+        // merge nothing), so a build that moved them costs merging and not
+        // the interface.
+        lro_passthrough_=!lro_raw_guard();
         // A successful raw request is the explicit rearm: the previous fault
         // count and any unconsumed one-shot test are reset here, never by the
         // sampler.
@@ -846,6 +958,7 @@ bool RdmaNetwork::lro_raw_request(bool enable) {
         lro_raw_requested_=true;
     } else {
         lro_raw_requested_=false;
+        lro_passthrough_=false;
         lro_raw_set_=lro_raw_get_=0;
     }
     return true;
@@ -854,6 +967,7 @@ bool RdmaNetwork::lro_raw_request(bool enable) {
 void RdmaNetwork::lro_raw_clear() {
     lro_raw_requested_=false;
     lro_raw_faulted_=false;
+    lro_passthrough_=false;
     lro_raw_set_=lro_raw_get_=0;
     lro_raw_fault_count_=0;
     lro_test_fault_armed_=false;
@@ -874,13 +988,14 @@ void RdmaNetwork::lro_raw_disable() {
     // that rearm or an explicit lro_raw_clear().
     lro_raw_requested_=false;
     lro_raw_faulted_=false;
+    lro_passthrough_=false;
     lro_raw_set_=lro_raw_get_=0;
     lro_test_fault_armed_=false;
 }
 
 bool RdmaNetwork::lro_delivery_available() const {
     return lro_raw_requested_ && !lro_raw_faulted_ &&
-           lro_raw_set_ && lro_raw_get_;
+           (lro_passthrough_ || (lro_raw_set_ && lro_raw_get_));
 }
 
 errno_t RdmaNetwork::raw_set_lro(mbuf_t mbuf,uint8_t segments) {
@@ -952,6 +1067,59 @@ bool RdmaNetwork::copy_rx(RxCopy &copy,const cx5::EthernetRxRing::View &view) {
         return false;
     }
     copy.packet=packet;
+    copy.bytes=view.bytes;
+    return true;
+}
+
+bool RdmaNetwork::loan_rx(RxCopy &copy,const cx5::EthernetRxRing::View &view,uint8_t *buffer,uint32_t piece) {
+    if (copy.packet || !buffer || view.data!=buffer || !view.bytes ||
+        piece<RxLoanPool::piece_bytes_min || piece>RxLoanPool::piece_bytes_default)
+        return false;
+    copy.error=0;
+    copy.bytes=0;
+    copy.stage=cx5::EthernetReceiveStage::none;
+    // This thread's hold keeps the buffer out of the pool while the chain is
+    // built, whatever is freed on the way.
+    uint32_t &holds=RxLoanPool::holds(buffer);
+    __atomic_store_n(&holds,1u,__ATOMIC_RELEASE);
+    mbuf_t head=nullptr,tail=nullptr;
+    bool whole=true;
+    for (uint32_t offset=0; offset<view.bytes; offset+=piece) {
+        const uint32_t bytes=view.bytes-offset<piece ? view.bytes-offset : piece;
+        mbuf_t part=nullptr;
+        if ((head ? mbuf_get(MBUF_DONTWAIT,MBUF_TYPE_DATA,&part)
+                  : mbuf_gethdr(MBUF_DONTWAIT,MBUF_TYPE_DATA,&part))!=0 || !part) {
+            whole=false;
+            break;
+        }
+        // A refusal has freed the mbuf and never calls the free routine.
+        __atomic_add_fetch(&holds,1,__ATOMIC_ACQ_REL);
+        if (mbuf_attachcluster(MBUF_DONTWAIT,MBUF_TYPE_DATA,&part,reinterpret_cast<caddr_t>(buffer+offset),
+                               RxLoanPool::piece_free,bytes,reinterpret_cast<caddr_t>(buffer))!=0 || !part) {
+            __atomic_sub_fetch(&holds,1,__ATOMIC_ACQ_REL);
+            whole=false;
+            break;
+        }
+        // From here freeing the piece gives its hold back.
+        if (head) mbuf_setnext(tail,part); else head=part;
+        tail=part;
+        if (mbuf_setdata(part,buffer+offset,bytes)!=0) {
+            whole=false;
+            break;
+        }
+    }
+    if (!whole || !head) {
+        // The pieces made so far give their holds back; with this thread's
+        // dropped as well the buffer is the caller's again, bytes intact.
+        if (head) mbuf_freem(head);
+        __atomic_store_n(&holds,0u,__ATOMIC_RELEASE);
+        return false;
+    }
+    mbuf_pkthdr_setlen(head,view.bytes);
+    RxLoanPool::lent();
+    // The stack's now: the last piece freed returns the buffer.
+    __atomic_sub_fetch(&holds,1,__ATOMIC_ACQ_REL);
+    copy.packet=head;
     copy.bytes=view.bytes;
     return true;
 }
@@ -1131,7 +1299,10 @@ RdmaNetwork::RxPrepState RdmaNetwork::prepare_rx(
         },
         [](void *opaque,void *packet,uint8_t segments) -> bool {
             auto *context=static_cast<PrepareContext *>(opaque);
+            // Without the two functions nothing was to be merged: an
+            // aggregate here is a fault, and neither address is called.
             if (!packet || !context->self->lro_delivery_available() ||
+                context->self->lro_passthrough_ ||
                 (segments>=2 && context->claim==cx5::EthernetRxChecksum::none)) {
                 context->latch_metadata_fault();
                 return false;
@@ -1195,9 +1366,14 @@ errno_t RdmaNetwork::submit_rx(RxBatch &batch) {
     // DLIL skips the ordinary input counters on Skywalk-capable interfaces.
     // A compatibility handler can still credit the list inside ifnet_input.
     // Bracket that one serialized handoff, not each packet or a whole second.
+    // Whether the stack counts such a list is a property of the attachment:
+    // it is learned from the first lists, which the caller serializes, and
+    // then applied without a look, so that lists may be handed up side by
+    // side.
+    const uint8_t credit=__atomic_load_n(&rx_credit_mode_,__ATOMIC_ACQUIRE);
     ifnet_stats_param counters{};
-    const bool sampled=managed_ && (ifnet_capabilities_supported(interface_)&IFCAP_SKYWALK) &&
-        ifnet_stat(interface_,&counters)==0;
+    const bool sampled=credit==rx_credit_learning && managed_ &&
+        (ifnet_capabilities_supported(interface_)&IFCAP_SKYWALK) && ifnet_stat(interface_,&counters)==0;
     const uint64_t packets=counters.packets_in, bytes=counters.bytes_in;
     const errno_t status=ifnet_input(interface_,batch.head,nullptr);
     if (status) {
@@ -1210,23 +1386,51 @@ errno_t RdmaNetwork::submit_rx(RxBatch &batch) {
     }
     // Never guess a partial delta. The list is consumed; only the saved
     // post-LRO totals remain valid. A failed sample cannot fail delivery.
-    if (sampled && ifnet_stat(interface_,&counters)==0 &&
-        counters.packets_in==packets && counters.bytes_in==bytes &&
-        (ifnet_capabilities_supported(interface_)&IFCAP_SKYWALK))
+    if (credit==rx_credit_ours) {
         ifnet_stat_increment_in(interface_,batch.count,batch.l2,0);
+    } else if (credit==rx_credit_learning) {
+        if (!managed_) {
+            // Nothing is ever added for an interface that is not ours.
+            __atomic_store_n(&rx_credit_mode_,rx_credit_stack,__ATOMIC_RELEASE);
+        } else if (sampled && ifnet_stat(interface_,&counters)==0) {
+            const bool ours=counters.packets_in==packets && counters.bytes_in==bytes &&
+                (ifnet_capabilities_supported(interface_)&IFCAP_SKYWALK);
+            if (ours) ifnet_stat_increment_in(interface_,batch.count,batch.l2,0);
+            // The same answer rx_credit_lists times running settles it; a
+            // change of answer starts the count again.
+            if (rx_credit_votes_ && rx_credit_last_!=ours) rx_credit_votes_=0;
+            rx_credit_last_=ours;
+            if (++rx_credit_votes_>=rx_credit_lists)
+                __atomic_store_n(&rx_credit_mode_,ours?rx_credit_ours:rx_credit_stack,__ATOMIC_RELEASE);
+        }
+    }
     for (unsigned i=0;i<batch.count;++i) credit_rx(batch.items[i]);
     batch=RxBatch{};
     return 0;
 }
 
+bool RdmaNetwork::submit_rx_own_thread(RxBatch &batch) {
+    if (!batch.head || !batch.count) return true;
+    if (!managed_ || !handoff_.required() || !data_path() || !__atomic_load_n(&if_up_,__ATOMIC_ACQUIRE))
+        return false;
+    // A receive queue's frames stay in order: this thread is their only
+    // source, as its lane was.
+    handoff_deliver(batch.head,batch.count,batch.l2);
+    for (unsigned i=0;i<batch.count;++i) credit_rx(batch.items[i]);
+    batch=RxBatch{};
+    return true;
+}
+
+// Lists may be credited from several threads at once.
 void RdmaNetwork::credit_rx(const RxBatch::Item &it) {
-    ++statistics_.in_packets; statistics_.in_bytes+=it.l2;
-    if (it.claim==cx5::EthernetRxChecksum::ipv4) ++statistics_.in_claims_ipv4;
-    else if (it.claim==cx5::EthernetRxChecksum::ipv6) ++statistics_.in_claims_ipv6;
+    __atomic_add_fetch(&statistics_.in_packets,1,__ATOMIC_RELAXED);
+    __atomic_add_fetch(&statistics_.in_bytes,it.l2,__ATOMIC_RELAXED);
+    if (it.claim==cx5::EthernetRxChecksum::ipv4) __atomic_add_fetch(&statistics_.in_claims_ipv4,1,__ATOMIC_RELAXED);
+    else if (it.claim==cx5::EthernetRxChecksum::ipv6) __atomic_add_fetch(&statistics_.in_claims_ipv6,1,__ATOMIC_RELAXED);
     if (it.segments>=2) {
-        ++statistics_.in_lro_aggregates;
-        statistics_.in_lro_segments+=it.segments;
-        statistics_.in_lro_bytes+=it.l3;
+        __atomic_add_fetch(&statistics_.in_lro_aggregates,1,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&statistics_.in_lro_segments,it.segments,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&statistics_.in_lro_bytes,it.l3,__ATOMIC_RELAXED);
     }
 }
 

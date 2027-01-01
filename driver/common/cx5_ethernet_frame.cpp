@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Ethernet frames as bytes: the validation test frame and its pattern, the
 // header fields and checksums transmit offload needs, multicast and reserved
 // addresses, and the flow hash. No kernel or card state; declared in

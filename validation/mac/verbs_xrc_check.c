@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* XRC between this Mac and a Linux peer, both ways.
  *
  * Each side opens an XRC domain, makes two XRC receive queues in it (each

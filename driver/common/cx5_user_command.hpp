@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // Firmware commands a process may issue for itself (the DevX model).
 //
@@ -257,6 +258,23 @@ inline bool user_command_prepare(uint8_t *in, size_t in_bytes, size_t out_bytes,
     } // a rewrite for another kind of table
     if (in[0] == 0x0a && in[1] == 0x00 && in[6] == uint8_t(steering_memory_object_type >> 8) &&
         in[7] == uint8_t(steering_memory_object_type)) {
+        rule = {};
+        return false;
+    }
+    // Nothing is sent on to another function of the card. Bytes 4 and 5
+    // are empty in every command listed here, and are where a card with
+    // tunnelled commands reads the function a command is for
+    // (general_obj_in_cmd_hdr.vhca_tunnel_id; Linux passes such a command
+    // without looking further, devx_is_general_cmd).
+    if (in[4] || in[5]) {
+        rule = {};
+        return false;
+    }
+    // Nor is an alias made of another function's object
+    // (general_obj_create_param.alias_object): the rest of that byte is how
+    // many objects one number stands for (log_obj_range), which is the
+    // process's to say.
+    if (in[0] == 0x0a && in[1] == 0x00 && (in[12] & 0x80)) {
         rule = {};
         return false;
     }

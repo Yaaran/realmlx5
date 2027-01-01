@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // When the two ports of one card are aggregated in firmware, and how their
 // queues are mapped. No IOKit and no firmware here: the driver's two
 // functions each describe their port, and the first function acts on the

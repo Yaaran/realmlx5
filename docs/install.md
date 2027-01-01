@@ -1,6 +1,6 @@
 # Install the native driver
 
-This is a development build for supervised hardware testing, not a signed consumer installer. These instructions target the 1.0rc driver. Neither the install script nor the package has been run on a Mac with no earlier installation in its current form; the script's route was last checked that way on upstream MCDMA, before the rename to realmlx5.
+This is a development build for supervised hardware testing, not a signed consumer installer. These instructions target the 1.0rc2 driver. Neither the install script nor the package has been run on a Mac with no earlier installation in its current form; the script's route was last checked that way on upstream MCDMA, before the rename to realmlx5.
 
 Read the removal section before starting. An experimental kernel driver can crash the Mac, and the development security settings reduce system protection. Have a backup, physical access and a separate management connection. Do not use the CX5 link for the SSH or Screen Sharing session that manages installation.
 
@@ -107,33 +107,33 @@ bash tools/install-native.sh --check
 sudo /bin/bash tools/install-native.sh --install
 ```
 
-Keep the printed backup directory. If `kmutil` requests approval, open System Settings → Privacy & Security, approve `org.realmlx5.cx5.native` or the displayed realmlx5 entry, authenticate and restart when macOS requests it. A load exit of zero alone does not establish that the new version owns the card. Do not repeatedly run the install block to dismiss an approval or dependency failure; read the actual error first.
+Keep the printed backup directory. If `kmutil` requests approval, open System Settings → Privacy & Security, approve `org.pancakes.realmlx5` or the displayed realmlx5 entry, authenticate and restart when macOS requests it. A load exit of zero alone does not establish that the new version owns the card. Do not repeatedly run the install block to dismiss an approval or dependency failure; read the actual error first.
 
 After approval and restart, shut down, connect the powered enclosure over Thunderbolt 5 and the network cables, then boot and sign in. This avoids relying on unvalidated removal of a running driver with mapped DMA pages. A port can report link on both sides while cabled to the wrong peer port; confirm where each cable goes before configuring addresses.
 
 On Mac laptops with Apple silicon, macOS can hold a newly connected accessory until the user approves it ([Apple: allow accessories to connect](https://support.apple.com/en-ie/102282)). Until **Allow accessory to connect** is accepted, System Information lists the enclosure on Thunderbolt but no PCI device behind it, so no driver can match the card. Confirm that `system_profiler SPPCIDataType` lists vendor `0x15b3` and the card's device ID before checking which driver owns it.
 
 ```sh
-kmutil showloaded --list-only --variant-suffix release | grep org.realmlx5.cx5.native
+kmutil showloaded --list-only --variant-suffix release | grep org.pancakes.realmlx5
 ioreg -r -c RealMLX5CX5Native -l
 ifconfig -a
 ibv_devices
 ```
 
-Check version 1.0rc (`RealMLX5NativeVersion`; the bundle and `kmutil` show the same release as `1.0fc1`, the form macOS requires of a kernel extension) and the UUID recorded from your own signed build. A mismatched UUID means the expected build is not loaded. `RealMLX5Quarantined` or a nonzero startup error requires diagnosis, not repeated transfer attempts. Identify a CX5 by its native registry parent, PCI identity and Ethernet link layer. A system Ethernet interface can also have an `enN` name. Never select a Thunderbolt transport for a RoCE transfer.
+Check version 1.0rc2 (`RealMLX5NativeVersion`; the bundle and `kmutil` show the same release as `1.0fc2`, the form macOS requires of a kernel extension) and the UUID recorded from your own signed build. A mismatched UUID means the expected build is not loaded. `RealMLX5Quarantined` or a nonzero startup error requires diagnosis, not repeated transfer attempts. Identify a CX5 by its native registry parent, PCI identity and Ethernet link layer. A system Ethernet interface can also have an `enN` name. Never select a Thunderbolt transport for a RoCE transfer.
 
 ### Installer package
 
 `tools/make-pkg.sh` builds an installer package from the same prepared candidate, as an alternative to the script above:
 
 ```sh
-bash tools/make-pkg.sh                 # writes build/realmlx5-1.0rc.pkg; installs nothing
-sudo /usr/sbin/installer -pkg build/realmlx5-1.0rc.pkg -target /
+bash tools/make-pkg.sh                 # writes build/realmlx5-1.0rc2.pkg; installs nothing
+sudo /usr/sbin/installer -pkg build/realmlx5-1.0rc2.pkg -target /
 ```
 
 It also opens in Installer: because it is unsigned, right-click it in Finder and choose Open. Installer shows what will happen, the license, and the approve-and-restart steps at the end, and refuses another architecture or a macOS version other than 27 before writing anything, and warns on a macOS 27 build that was not audited. The package also installs `/usr/local/libexec/realmlx5/uninstall.sh`, which removes what the package wrote and asks macOS to drop the extension from its auxiliary kext collection: run it with `sudo` in Terminal, approve the change macOS asks about, then restart. Without that rebuild the driver goes on loading at every restart; `sudo kmutil rebuild` does it by hand.
 
-The package installs the kernel extension, the verbs provider, the provider configuration and the `realmlx5` tool (`/usr/local/libexec/realmlx5/realmlx5`). The check and test programs are not installed; they are used from `build/` in a source checkout. macOS has no distribution to package the userspace libraries a port of DPDK or TRex links, as Linux has rdma-core, so the package carries those too: `librealmlx5devx.a` and `librealmlx5dr.a` in `/usr/local/lib`, their headers in `/usr/local/include`, `realmlx5-devx.pc` and `realmlx5-dr.pc` in `/usr/local/lib/pkgconfig`, and their license texts in `/usr/local/share/doc/realmlx5`. The compiler looks in those places already, so a build needs no path to a source checkout. The install script above does not install them. Installing the libraries from a package has not been run on any machine yet. Before writing anything it refuses a macOS version other than 27 and warns on a macOS 27 build that is not in the audited list, backs up an existing realmlx5 or MCDMA installation to `/Library/Application Support/realmlx5-backup.*`, and removes the MCDMA one. It then asks macOS to load the driver; approval in System Settings and the restart are the same as above. It changes no Recovery setting.
+The package installs the kernel extension, the verbs provider, the provider configuration and the `realmlx5` tool (`/usr/local/bin/realmlx5`, on the default path, with its manual page, `man realmlx5`, and its zsh completion; the installation script puts them in the same places). `realmlx5 help` lists its commands, and `realmlx5 version` says whether the tool, the driver installed and the driver loaded are one build. The check and test programs are not installed; they are used from `build/` in a source checkout. macOS has no distribution to package the userspace libraries a port of DPDK or TRex links, as Linux has rdma-core, so the package carries those too: `librealmlx5devx.a` and `librealmlx5dr.a` in `/usr/local/lib`, their headers in `/usr/local/include`, `realmlx5-devx.pc` and `realmlx5-dr.pc` in `/usr/local/lib/pkgconfig`, and their license texts in `/usr/local/share/doc/realmlx5`. The compiler looks in those places already, so a build needs no path to a source checkout. The install script above does not install them. Installing the libraries from a package has not been run on any machine yet. Before writing anything it refuses a macOS version other than 27 and warns on a macOS 27 build that is not in the audited list, backs up an existing realmlx5 or MCDMA installation to `/Library/Application Support/realmlx5-backup.*`, and removes the MCDMA one. It then asks macOS to load the driver; approval in System Settings and the restart are the same as above. It changes no Recovery setting.
 
 The package is unsigned and carries a kernel extension that is ad-hoc signed for a Mac in the development configuration of section 1, so it is not a general distribution. It has been used once, on 2026-12-22, to upgrade the lab Mac from an existing realmlx5 installation; the driver loaded after the restart and the RDMA, TCP and UDP checks passed. On 2026-12-27 it was installed on a Mac with no previous installation and removed again; `docs/hardware-validation.md` records that run and what it found.
 
@@ -195,7 +195,7 @@ On the Mac, find the wired port by its hardware MAC address in `networksetup -li
 
 ```sh
 build/cx5-native-check --provider /usr/local/lib/rdma/librealmlx5-rdmav34.so --require-gid
-# installed from the package, with no checkout: /usr/local/libexec/realmlx5/realmlx5 check --require-gid
+# installed from the package, with no checkout: realmlx5 check --require-gid
 ibv_devinfo
 ```
 
@@ -278,13 +278,14 @@ Repeat with `--payload-bytes 1024`, use a fresh output name for every run, and r
 
 Stop all RDMA applications and shut down before disconnecting the enclosure. Boot without it attached. Do not test live unload or cable removal while work queues or memory mappings exist; those hardware lifetime checks remain outstanding.
 
-To remove this installation, move its three installed components out of the loader's directories and ask macOS to rebuild its collections:
+To remove this installation, move its installed components out of the loader's directories and ask macOS to rebuild its collections:
 
 ```sh
 sudo /bin/bash <<'SH'
 set -euo pipefail
 saved=$(/usr/bin/mktemp -d '/Library/Application Support/realmlx5-removed.XXXXXX')
-for item in /Library/Extensions/RealMLX5CX5Native.kext /usr/local/lib/rdma/librealmlx5-rdmav34.so /etc/libibverbs.d/realmlx5.driver; do
+for item in /Library/Extensions/RealMLX5CX5Native.kext /usr/local/lib/rdma/librealmlx5-rdmav34.so /etc/libibverbs.d/realmlx5.driver \
+            /usr/local/bin/realmlx5 /usr/local/share/man/man8/realmlx5.8 /usr/local/share/zsh/site-functions/_realmlx5; do
   if [ -e "$item" ]; then /bin/mv "$item" "$saved/$(/usr/bin/basename "$item")"; fi
 done
 printf 'Removed files saved in: %s\n' "$saved"

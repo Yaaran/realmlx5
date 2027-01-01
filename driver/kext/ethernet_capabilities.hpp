@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // ManagedCapabilities: the Ethernet interface's offload capabilities and MTU
 // as macOS sees them, kept consistent with what the card is set to.
 #pragma once

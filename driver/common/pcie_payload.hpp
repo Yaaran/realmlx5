@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The maximum payload size field of a PCI Express Device Control register,
 // and what a Device Capabilities register says a device can take.
 #pragma once

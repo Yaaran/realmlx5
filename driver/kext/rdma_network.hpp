@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // clang-format off
 // Not formatted: the offline fixtures in tests/fixtures/managed_multicast and
 // tests/fixtures/managed_stats lift code out of this file by its exact lines.
@@ -40,6 +41,19 @@ struct NetworkDataPath {
     // Programs an IPv6/IPv4 multicast group; called with the command lock.
     bool (*multicast)(void *context, const uint8_t mac[6], bool join) = nullptr;
     bool (*live)(void *context) = nullptr;
+    // Optional: the address at which the card reads `bytes` of memory at
+    // this physical address, all within one page. False when it has none;
+    // the frame is then copied. Must not sleep.
+    bool (*send_address)(void *context, uint64_t physical, uint32_t bytes,
+                         uint64_t &dma) = nullptr;
+    // Optional, where send_address has none (behind an IOMMU): map these
+    // whole pages, by physical address, for the card to read for as long
+    // as `packet` is held, in one call, and give each one's address. The
+    // mapping belongs to the packet: send_forget undoes it, and is called
+    // for each packet before it is freed. May sleep.
+    bool (*send_map)(void *context, void *packet, const uint64_t *pages,
+                     uint32_t count, uint64_t *dma) = nullptr;
+    void (*send_forget)(void *packet) = nullptr;
 };
 
 // A BSD address interface for an RDMA port. It carries the physical HCA MAC
@@ -76,6 +90,12 @@ public:
     bool lro_raw_guard();
     bool lro_raw_request(bool enable);
     bool lro_delivery_available() const;
+    // The raw request stands but the kernel's two functions were not found:
+    // frames are delivered one at a time and neither address is ever called.
+    bool lro_passthrough() const { return lro_passthrough_; }
+    // The stack can be told a merged packet's segment count: what the
+    // registry reports as the KPI being there.
+    bool lro_count_available() const { return lro_delivery_available() && !lro_passthrough_; }
     uint64_t lro_raw_faults() const { return lro_raw_fault_count_; }
     bool lro_raw_faulted() const { return lro_raw_faulted_; }
     void lro_raw_clear();
@@ -152,7 +172,20 @@ public:
     };
     // Allocate one mbuf and copy the whole frame into it. A failed or partial
     // copyback frees the mbuf, so a failed copy never escapes with a packet.
+    // submit_rx must be one at a time for the port while this is true: while
+    // it is still learning whether the stack counts the lists it is given,
+    // and for the worker hand-off. Afterwards lists may be submitted from
+    // several threads at once.
+    bool submit_rx_serial() const {
+        return handoff_.required() || __atomic_load_n(&rx_credit_mode_,__ATOMIC_ACQUIRE)==rx_credit_learning;
+    }
     static bool copy_rx(RxCopy &copy, const cx5::EthernetRxRing::View &view);
+    // The same result with no copy: the frame's bytes are already in
+    // `buffer` (a RxLoanPool buffer, which view.data points into) and the
+    // buffer becomes the packet's storage. True: the buffer is the stack's
+    // and comes back through the pool. False: it is still the caller's.
+    // The packet is a chain of pieces of at most `piece` bytes each.
+    static bool loan_rx(RxCopy &copy, const cx5::EthernetRxRing::View &view, uint8_t *buffer, uint32_t piece);
     static void discard_rx_copy(RxCopy &copy);
     enum class RxPrepState : uint8_t { prepared, retryable, terminal };
     // With copy==nullptr this is the original serial path. With a supplied
@@ -163,6 +196,12 @@ public:
                            cx5::EthernetReceiveStage &stage, int &error,
                            RxCopy *copy=nullptr);
     errno_t submit_rx(RxBatch &batch);
+    // With the worker hand-off in force, for a thread that holds no driver
+    // lock and is the only one delivering its receive queues: the list goes
+    // to the stack on this thread, with no second thread in between. False
+    // when the hand-off is not in force; the list is then untouched.
+    bool submit_rx_own_thread(RxBatch &batch);
+    bool handoff_required() const { return handoff_.required(); }
     void credit_rx(const RxBatch::Item &it);
     // Synchronous input: started before the interface can attach, and the only
     // route to the stack from then on. See rx_handoff.hpp.
@@ -170,6 +209,11 @@ public:
     void handoff_cancel();
     void handoff_stop();
     RxHandoff::Totals handoff_totals() const { return handoff_.totals(); }
+    // Frames the stack sent while the interface was not up; they were freed.
+    uint64_t out_down() const { return __atomic_load_n(&out_down_,__ATOMIC_RELAXED); }
+    // Whether a frame refused for want of room is reported to the stack.
+    void out_full_quiet(bool on) { __atomic_store_n(&out_full_quiet_,on,__ATOMIC_RELAXED); }
+    uint64_t out_full_untold() const { return __atomic_load_n(&out_full_untold_,__ATOMIC_RELAXED); }
     uint64_t handoff_refused() const {
         return __atomic_load_n(&handoff_refused_,__ATOMIC_RELAXED);
     }
@@ -299,6 +343,8 @@ private:
     // unfinished; the header offsets are derived from the frame later, so a
     // flag that does not fit the frame is refused there, never trusted here.
     static bool packet_offload(void *,void *packet,cx5::EthernetTxMetadata &metadata);
+    static size_t packet_pieces(void *context,void *packet,uint64_t offset,uint32_t length,
+                                cx5::EthernetTxPiece *out,size_t capacity);
     errno_t raw_set_lro(mbuf_t mbuf,uint8_t segments);
     errno_t raw_get_lro(mbuf_t mbuf,uint8_t *segments,uint8_t *duplicates);
     void count_rx_failure(cx5::EthernetReceiveStage stage,int error,uint16_t bytes);
@@ -311,8 +357,12 @@ private:
     IOLock *handoff_probe_lock_=nullptr;
     uint8_t handoff_credit_=0; // 0 unknown, 1 the stack counts, 2 the driver does
     uint64_t handoff_refused_=0;
+    uint64_t out_down_=0;
+    uint64_t out_full_untold_=0;
+    bool out_full_quiet_=false;
     uint32_t offload_=0;
     bool lro_raw_requested_=false;
+    bool lro_passthrough_=false;
     bool lro_raw_faulted_=false;
     bool lro_offload_fault_=false;
     uintptr_t lro_raw_set_=0,lro_raw_get_=0;
@@ -369,6 +419,12 @@ private:
     uint8_t managed_installed_[managed_multicast_extra_limit][6]{};
     uint32_t managed_installed_count_=0;
     Statistics statistics_{};
+    // Who adds a submitted list to the interface's input counters.
+    static constexpr uint8_t rx_credit_learning=0, rx_credit_stack=1, rx_credit_ours=2;
+    static constexpr uint32_t rx_credit_lists=32;
+    uint8_t rx_credit_mode_=rx_credit_learning;
+    uint32_t rx_credit_votes_=0;
+    bool rx_credit_last_=false;
     RxFailures rx_failures_{};
 };
 }

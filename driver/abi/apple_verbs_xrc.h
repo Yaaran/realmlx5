@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* XRC for applications on macOS.
  *
  * Apple's <infiniband/verbs.h> carries the XRC entries of the context table

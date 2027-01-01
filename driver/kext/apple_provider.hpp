@@ -1,11 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
 // AppleProvider: what stands between Apple's RDMA family and the card. One per
 // port. It keeps every verbs object a process holds, checks each request
 // before the card sees it, and releases what a process leaves behind.
 #pragma once
+#include "realmlx5_qp_report.h"
 #include "apple_data_verbs.hpp"
 #include "registered_memory.hpp"
 #include "cq_mapping.hpp"
 #include "cx5_limits.h"
+#include "pin_shards.hpp"
 
 struct ib_device;
 namespace cx5_native {
@@ -131,8 +134,9 @@ public:
     // Typed caller proof required before any hardware write. The provider
     // cannot itself establish paired-PF physical scope or that the driver
     // retired the complete engine, so the caller must validate both and bind
-    // this authority to the reservation generation.
-    enum class MtuPhysicalScope : uint8_t { none, dedicated_pair };
+    // this authority to the reservation generation. single_function is the
+    // caller's proof for a function it holds with no sibling of its own.
+    enum class MtuPhysicalScope : uint8_t { none, dedicated_pair, single_function };
     enum class MtuEngineRetirement : uint8_t { not_retired, complete };
     struct MtuWriteAuthority {
         MtuPhysicalScope scope = MtuPhysicalScope::none;
@@ -202,6 +206,13 @@ public:
     SampleStatus try_sample_pcie(Hca::PcieCounters &counters, bool &sampled);
     // The port's IEEE 802.3 counters, under the same try-only rule.
     SampleStatus try_sample_wire(uint64_t counters[Hca::port_counter_count]);
+    // The command lock alone, for commands sent to the card from outside the
+    // provider: virtual-function administration and their counters, which
+    // use the same command slot as every verbs command. 1: held, to be given
+    // back with commands_leave(); 0: busy and not waited for; -1: no lock
+    // yet, so nobody else is commanding.
+    int commands_enter(bool wait);
+    void commands_leave();
     struct SamplerCounters {
         uint64_t attempts = 0, command_busy = 0, provider_busy = 0, publish_busy = 0, failures = 0;
     };
@@ -291,6 +302,7 @@ public:
     bool ethernet_ip_start(Hca::EthernetQueues &queues, uint16_t mtu);
     bool ethernet_ip_stop(Hca::EthernetQueues &queues);
     bool ethernet_lro_merge(Hca::EthernetQueues &queues, bool on);
+    bool ethernet_out_of_buffer(Hca::EthernetQueues &queues, uint32_t &dropped);
     int ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5::EthernetFrameSource &frame, uint16_t &bytes);
     // The 1 ms service pair. RX runs under the driver's control lock only (the
     // staging ring has one producer and one consumer, both there) and never
@@ -304,6 +316,86 @@ public:
     // software-LRO TX wake.
     bool ethernet_tx_service(Hca::EthernetQueues &queues, bool *deferred = nullptr,
                              const uint64_t *expected_epoch = nullptr);
+    // Per-queue send service ("lanes"). Asked for here, taken at the next
+    // ethernet_ip_start and constant until that engine stops; it needs the
+    // dedicated Ethernet doorbell page. Each send queue is then serviced by
+    // whichever thread takes its TxQueue::busy flag: the sending thread for
+    // the queue its frame went to, a send worker for its group of queues, or
+    // the workloop. None of them takes eth_lock_ or the verbs lock, so
+    // different queues are serviced at the same time. ethernet_tx_service()
+    // covers every queue in that way while lanes are active.
+    void ethernet_tx_lanes_request(bool on) { __atomic_store_n(&eth_tx_lanes_wanted_, on, __ATOMIC_RELEASE); }
+    bool ethernet_tx_lanes_requested() const { return __atomic_load_n(&eth_tx_lanes_wanted_, __ATOMIC_ACQUIRE); }
+    bool ethernet_tx_lanes() const { return eth_admitted_ && __atomic_load_n(&eth_tx_lanes_, __ATOMIC_ACQUIRE); }
+    struct EthernetTxPass {
+        uint32_t completed = 0, posted = 0;
+        // A queue was left with work asked for and no owner: call again soon.
+        bool deferred = false;
+    };
+    // Service the send queues whose index is `group` modulo `groups`. False
+    // when lanes are not active or nothing moved.
+    bool ethernet_tx_lane_group(Hca::EthernetQueues &queues, unsigned group, unsigned groups, EthernetTxPass &pass,
+                                const uint64_t *expected_epoch = nullptr);
+    // True once after a sending thread left its queue as `deferred` above.
+    // With direct sending, a frame staged on a send queue may be left to
+    // that queue's own thread: the function is asked with the queue's index
+    // and returns true when it has woken the thread that will post it.
+    // False, and the sending thread posts as usual. Set before any sending.
+    using EthernetTxHandoff = bool (*)(void *context, unsigned queue);
+    void ethernet_tx_handoff(EthernetTxHandoff function, void *context) {
+        eth_tx_handoff_context_ = context;
+        eth_tx_handoff_ = function;
+    }
+    // With direct sending: a sender that finds its send queue free, with
+    // nothing staged and room on the card, copies the frame from the stack's
+    // buffers straight into the card's and posts it: one copy, not two.
+    // Send queues given to flows in turn, where the flow's hash alone would
+    // put two busy flows on one queue and leave another empty.
+    void ethernet_tx_flow_spread(bool on) { __atomic_store_n(&eth_tx_flow_spread_, on, __ATOMIC_RELEASE); }
+    unsigned ethernet_tx_flow_queue(uint32_t hash, unsigned queues_live, uint64_t epoch);
+    void ethernet_tx_single_copy(bool on) { __atomic_store_n(&eth_tx_single_copy_, on, __ATOMIC_RELEASE); }
+    // Large TCP sends on the single-copy path leave their payload in the
+    // stack's buffers and the card reads it there, when the frame can say
+    // where it lies. Anything else is copied as before.
+    // Which groups of sending threads have nobody inside the send path at
+    // this moment (cx5::SendMap). A sender pins and unpins on one thread.
+    uint32_t ethernet_tx_quiet() const { return eth_tx_pins_.quiet(); }
+    // Clock ticks the last reserve_mtu waited for the command lock (0) and
+    // then the provider lock (1).
+    uint64_t mtu_reserve_wait(unsigned which) const { return mtu_reserve_waits_[which & 1]; }
+    // Asked when a pinned registration finds the mapping window full,
+    // before anything else is given up: free what the window holds that is
+    // only kept for speed (the send mappings). True if room was made. May
+    // sleep for a few tenths of a second.
+    void window_shed(bool (*shed)(void *context), void *context) {
+        window_shed_ = shed;
+        window_shed_context_ = context;
+    }
+    void ethernet_tx_no_copy(bool on) { __atomic_store_n(&eth_tx_no_copy_, on, __ATOMIC_RELEASE); }
+    bool ethernet_tx_take_lane_deferred() {
+        return __atomic_load_n(&eth_lane_deferred_flag_, __ATOMIC_RELAXED) &&
+               __atomic_exchange_n(&eth_lane_deferred_flag_, false, __ATOMIC_ACQ_REL);
+    }
+    // Back-pressure for an interface the stack pushes into: a sender whose
+    // queue has no room sleeps up to this many microseconds for a completion
+    // to make some, then tries once more, in place of an immediate ENOBUFS.
+    // 0 (the default) never sleeps. Takes effect at once.
+    static constexpr uint32_t ethernet_tx_wait_max = 5000;
+    void ethernet_tx_wait_set(uint32_t microseconds) {
+        __atomic_store_n(&eth_tx_wait_us_, microseconds > ethernet_tx_wait_max ? ethernet_tx_wait_max : microseconds,
+                         __ATOMIC_RELEASE);
+    }
+    uint32_t ethernet_tx_wait() const { return __atomic_load_n(&eth_tx_wait_us_, __ATOMIC_ACQUIRE); }
+    // The same without sleeping, for direct sending: the sender stays on its
+    // queue, taking completions and posting what is staged every few
+    // microseconds, until there is room or this long has passed. The stack
+    // answers a refusal (ENOBUFS) by cutting the connection's window to one
+    // segment, so a short stay costs less. It depends on no other thread, so
+    // it is safe where the stack runs on the driver's own threads.
+    void ethernet_tx_poll_set(uint32_t microseconds) {
+        __atomic_store_n(&eth_tx_poll_us_, microseconds > ethernet_tx_wait_max ? ethernet_tx_wait_max : microseconds,
+                         __ATOMIC_RELEASE);
+    }
     // One pass over both halves, RX first. Used by the diagnostics tests and
     // by any caller that wants a single synchronous service.
     bool ethernet_service(Hca::EthernetQueues &queues);
@@ -337,6 +429,33 @@ public:
         uint64_t pressure_attempts = 0, pressure_recovered = 0;
         uint64_t deferred_ethernet = 0, deferred_verbs = 0, dma_blocked = 0;
         uint64_t offload_requested = 0, offload_refused = 0;
+        // Lanes: frames posted and completions taken on a sending thread,
+        // times a queue was found owned, extra passes an owner ran because
+        // it was asked to, and times it gave up with work still asked for.
+        uint64_t direct_posts = 0, direct_completions = 0, lane_busy = 0, lane_again = 0, lane_deferred = 0;
+        // At a stop: posts and completions taken while flushing, and stops
+        // that reached the limit with frames still unsent.
+        uint64_t stop_flushed = 0, stop_flush_timeouts = 0;
+        // Frames posted with one copy, by the sender.
+        uint64_t single_copy_posts = 0;
+        // Sends posted without a copy; ones copied because the frame could
+        // not say where its bytes lie for the card (too many pieces, memory
+        // with no device address); ones copied because the work element
+        // could not carry them. Held: such sends not yet completed.
+        uint64_t no_copy_posts = 0, no_copy_unplaced = 0, no_copy_refused = 0;
+        // Large sends copied because another thread had their queue.
+        uint64_t no_copy_staged = 0;
+        uint64_t no_copy_staged_why[8]{};
+        // Large sends that found their queue taken and were staged by
+        // reference, to be posted without a copy by the queue's owner.
+        uint64_t no_copy_referenced = 0;
+        int64_t no_copy_held = 0;
+        uint64_t flows_given = 0, flows_shared = 0;
+        // Sends that stayed for room, and the looks they took.
+        uint64_t poll_stays = 0, poll_passes = 0;
+        // Back-pressure: senders put to sleep, woken by freed room, and
+        // woken by the time limit instead.
+        uint64_t waits = 0, wait_wakes = 0, wait_timeouts = 0;
     };
     EthernetCounters ethernet_counters() const;
     // Coherent per-lane TX snapshot under the Ethernet data lock. Output may
@@ -435,8 +554,15 @@ public:
     // Sampler-side snapshot that never waits for the data lock; false means
     // busy, and the caller keeps the previous values.
     bool try_gid_status(GidStatus &status);
+    bool try_qp_report(::realmlx5_qp_report *out, size_t room, uint32_t &total);
+    bool try_holder_report(::realmlx5_holder_report *out, size_t room, uint32_t &total);
     void dispatch_port_event(bool active);
     void quiesce();
+    // From here every data call (post, poll, arm) fails at once, and this
+    // waits, for a bounded time, until none is in flight: see the definition.
+    void refuse_data_calls();
+    void admit_data_calls() { __atomic_store_n(&data_refused_, false, __ATOMIC_RELEASE); }
+    bool data_refused_ = false;
     // Recovery: the function-level reset, taken with the lock that
     // serializes firmware commands so none is in flight underneath it.
     IOReturn reset_function();
@@ -726,9 +852,11 @@ private:
         Hca::UserContext context;
         uint32_t generation = 0;
         bool open = false;
-        uint32_t holders = 0;              // connections and joined contexts using it; it closes with the last
-        uint32_t connections = 0;          // the connections among them
-        void *opener = nullptr;            // the task that opened it: only it may join a verbs context to it
+        uint32_t holders = 0;     // connections and joined contexts using it; it closes with the last
+        uint32_t connections = 0; // the connections among them
+        void *opener = nullptr;   // the task that opened it: only it may join a verbs context to it
+        int32_t opener_pid = 0;   // that process, as `realmlx5 rdma procs` names it
+        char opener_name[16] = {};
         uint16_t rates[user_rate_limit]{}; // entries of the device's rate table it asked for
         UserMatch *matches = nullptr;      // user_match_limit entries, made on first use
         UserFlow flows[user_flow_limit]{};
@@ -797,6 +925,10 @@ private:
     // for contention. Only O(1) bookkeeping runs under it, and nothing else is
     // acquired while it is held.
     IOSimpleLock *eth_fifo_lock_ = nullptr;
+    // One per send queue, for that queue's staging ring: a leaf, taken alone
+    // or inside eth_fifo_lock_. Senders on different queues share nothing
+    // per frame but two counters.
+    IOSimpleLock *eth_txq_lock_[Hca::EthernetQueues::ethernet_tx_queues_max]{};
     // Set only after an ip start succeeded; cleared before stop and
     // quiescence. output() and the timer read it without a lock.
     SharedFlag eth_admitted_{false};
@@ -813,10 +945,58 @@ private:
     uint64_t eth_offload_requested_ = 0, eth_offload_refused_ = 0;
     uint64_t sampler_attempts_ = 0, sampler_command_busy_ = 0, sampler_provider_busy_ = 0, sampler_publish_busy_ = 0,
              sampler_failures_ = 0;
-    // Reservations between reserve and publish. Stop waits for zero before it
-    // clears the ring, so no producer can overwrite a slot of the next
-    // generation. Guarded by eth_fifo_lock_.
-    uint32_t eth_tx_in_flight_ = 0;
+    // Threads between reserve and publish, and owners of a send queue. Stop
+    // clears admission and then waits for none, so no producer can overwrite
+    // a slot of the next generation. A thread raises its own counter and
+    // then reads admission; no lock, and no memory every sender writes.
+    cx5::PinShards eth_tx_pins_;
+    // Lanes: what was asked for, and what the admitted engine runs with
+    // (written under eth_fifo_lock_ before admission, constant while
+    // admitted). A lane owner holds one eth_tx_pins_ pin for its pass.
+    bool eth_tx_lanes_wanted_ = false, eth_tx_lanes_ = false, eth_lane_deferred_flag_ = false;
+    bool eth_tx_single_copy_ = false;
+    bool eth_tx_no_copy_ = false;
+    uint64_t mtu_reserve_waits_[2]{};
+    bool (*window_shed_)(void *context) = nullptr;
+    void *window_shed_context_ = nullptr;
+    uint64_t eth_no_copy_staged_why_[8]{};
+    uint64_t eth_no_copy_posts_ = 0, eth_no_copy_unplaced_ = 0, eth_no_copy_refused_ = 0, eth_no_copy_staged_ = 0,
+             eth_no_copy_referenced_ = 0;
+    // Which send queue each flow was given: time of last use, 16 bits of the
+    // flow's hash, the engine it was given in, the queue. A flow keeps its
+    // queue while it sends, so its frames stay in order.
+    static constexpr unsigned eth_tx_flows = 1024;
+    bool eth_tx_flow_spread_ = false;
+    uint32_t eth_tx_flow_next_ = 0;
+    uint64_t eth_tx_flow_given_ = 0, eth_tx_flow_shared_ = 0;
+    uint64_t eth_tx_flow_[eth_tx_flows]{};
+    uint64_t eth_single_copy_posts_ = 0;
+    // 0 or an errno when it took the frame; -1 when the staging path must.
+    int ethernet_tx_post_single(Hca::EthernetQueues &queues, unsigned index, const cx5::EthernetFrameSource &frame,
+                                uint32_t limit, uint32_t maximum, uint16_t &bytes);
+    EthernetTxHandoff eth_tx_handoff_ = nullptr;
+    void *eth_tx_handoff_context_ = nullptr;
+    static constexpr unsigned ethernet_tx_flush_ms = 30;
+    uint64_t eth_stop_flushed_ = 0, eth_stop_flush_timeouts_ = 0;
+    uint64_t eth_direct_posts_ = 0, eth_direct_completions_ = 0, eth_lane_busy_ = 0, eth_lane_again_ = 0,
+             eth_lane_deferred_ = 0;
+    // Senders asleep for room, per send queue; the address of an entry is
+    // the event they sleep on. eth_wait_lock_ is taken with no other provider
+    // lock held, and only eth_fifo_lock_ is taken inside it.
+    IOLock *eth_wait_lock_ = nullptr;
+    uint32_t eth_tx_wait_us_ = 0, eth_tx_poll_us_ = 0;
+    static constexpr uint32_t ethernet_tx_poll_step_us = 5;
+    uint64_t eth_poll_stays_ = 0, eth_poll_passes_ = 0;
+    uint32_t eth_tx_waiters_[Hca::EthernetQueues::ethernet_tx_queues_max]{};
+    uint64_t eth_tx_waits_ = 0, eth_tx_wait_wakes_ = 0, eth_tx_wait_timeouts_ = 0;
+    bool ethernet_tx_pin(const uint64_t *expected_epoch);
+    void ethernet_tx_unpin();
+    void ethernet_tx_lane_run(Hca::EthernetQueues &queues, unsigned index, EthernetTxPass &pass, bool sender);
+    uint32_t ethernet_tx_lane_post_staged(Hca::EthernetQueues &queues, unsigned index, bool &blocked);
+    bool ethernet_tx_wait_room(Hca::EthernetQueues &queues, unsigned index, uint64_t epoch, uint32_t bytes,
+                               uint32_t microseconds);
+    void ethernet_tx_wake(unsigned index);
+    void ethernet_tx_wake_all();
     uint8_t ethernet_vector_ = 0xff, ethernet_vector1_ = 0xff;
     void *network_ = nullptr;
     bool gid_live_ = false;

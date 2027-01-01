@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Sends Ethernet frames from a process's own send queue on a realmlx5 port,
 // through the command channel (driver/abi/realmlx5_devx.h) and nothing else.
 // Run as root: devx-frame en15 [count]

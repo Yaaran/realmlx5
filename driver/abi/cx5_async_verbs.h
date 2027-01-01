@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Async event declarations that Apple's <infiniband/verbs.h> leaves out.
  * Apple's librdma exports ibv_get_async_event and ibv_ack_async_event and its
  * kernel core queues the events; only the header is silent. The layout and

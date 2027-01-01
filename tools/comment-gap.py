@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """A rough count of functions in the project's own code that have no comment.
 
 A function counts as commented if a comment sits directly above its

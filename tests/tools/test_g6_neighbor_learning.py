@@ -1103,17 +1103,17 @@ class CheckerBindingTests(unittest.TestCase):
                  *self.SELECTED]
         self.assertEqual(self.check(lines), 36)
 
-    def test_every_supported_cx5_part_is_accepted(self):
-        for part in ('0x1015', '0x1017', '0x1019'):
+    def test_every_supported_part_is_accepted(self):
+        for part in ('0x1013', '0x1015', '0x1017', '0x1019', '0x101b', '0x101d', '0x101f', '0x1021'):
             with self.subTest(part=part):
                 lines = list(self.SELECTED)
                 lines[0] = lines[0].replace('part=0x1019', f'part={part}')
                 self.assertEqual(self.check(lines), 36)
 
-    def test_identity_and_exact_status_must_describe_an_active_cx5(self):
+    def test_identity_and_exact_status_must_describe_an_active_supported_card(self):
         variants = {
             'wrong vendor': [self.SELECTED[0].replace('0x15b3', '0x15b4'), None, None],
-            'non-CX5 part': [self.SELECTED[0].replace('0x1019', '0x1013'), None, None],
+            'unlisted part': [self.SELECTED[0].replace('0x1019', '0x1023'), None, None],
             'two ports': [self.SELECTED[0].replace('ports=1', 'ports=2'), None, None],
             'cx5=0': [self.SELECTED[0].replace('cx5=1', 'cx5=0'), None, None],
             'port!=1': [None, self.SELECTED[1].replace('port=1', 'port=2'), None],
@@ -1127,7 +1127,7 @@ class CheckerBindingTests(unittest.TestCase):
             with self.subTest(case=label):
                 with self.assertRaises(RuntimeError) as ctx:
                     self.check(lines)
-                self.assertIn('not an active CX5', str(ctx.exception))
+                self.assertIn('not an active supported card', str(ctx.exception))
 
     def test_gid_line_must_match_the_selected_endpoint(self):
         variants = {

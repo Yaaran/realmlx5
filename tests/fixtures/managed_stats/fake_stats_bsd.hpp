@@ -88,6 +88,16 @@ void mbuf_setnextpkt(mbuf_t, mbuf_t);
 size_t mbuf_pkthdr_len(mbuf_t);
 void *mbuf_pkthdr_header(mbuf_t);
 int mbuf_copydata(mbuf_t, size_t, size_t, void *);
+/* One data block per mbuf: no chain, and its address stands for itself. */
+mbuf_t mbuf_next(mbuf_t);
+size_t mbuf_len(mbuf_t);
+void *mbuf_data(mbuf_t);
+typedef uint64_t addr64_t;
+addr64_t mbuf_data_to_physical(void *);
+#ifndef PAGE_SIZE
+#define PAGE_SIZE 16384u
+#define PAGE_MASK (PAGE_SIZE - 1)
+#endif
 void mbuf_freem(mbuf_t);
 void mbuf_freem_list(mbuf_t);
 int mbuf_get_csum_requested(mbuf_t, mbuf_csum_request_flags_t *, uint32_t *);

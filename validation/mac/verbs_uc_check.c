@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Unreliable connected queue pairs, used the way MLX's JACCL backend uses
  * them (mlx/distributed/jaccl/lib/jaccl/rdma.cpp, read 2026-12-25): one
  * 64-entry completion queue that is polled, a queue pair of 32 sends and 32

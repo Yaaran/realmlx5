@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Encoders and decoders for the RDMA data path, with no kernel or card state:
 // memory-window keys, send requests, the connected queue pair's transitions
 // and completion entries. Declared in cx5_verbs.hpp.
@@ -104,6 +105,18 @@ size_t create_window_mkey(uint8_t *p, size_t capacity, uint32_t pd, uint8_t key,
     set_bits(m, 64, 0x38, 8, key);
     set_bits(m, 64, 0x68, 24, pd);
     set_bits(m, 64, 0x1a0, 32, 4);
+    return 0x110;
+}
+size_t create_physical_mkey(uint8_t *p, size_t capacity, uint32_t pd, uint8_t key) {
+    if (!p || capacity < 0x110 || !key || !pd || pd > 0xffffff) return 0;
+    memset(p, 0, 0x110);
+    write_be32(p, 0x2000000);
+    auto *m = p + 16;
+    set_bits(m, 64, 0x15, 1, 1); // Local read. Access mode 0: addresses as they are.
+    set_bits(m, 64, 0x20, 24, 0xffffff);
+    set_bits(m, 64, 0x38, 8, key);
+    set_bits(m, 64, 0x60, 1, 1); // length64: the whole address space
+    set_bits(m, 64, 0x68, 24, pd);
     return 0x110;
 }
 namespace {

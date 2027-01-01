@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Translation between Apple's verbs structures and the card's: completion
 // status and opcodes, and the work requests a kernel-posted send or receive
 // carries. Declared in apple_data_verbs.hpp.

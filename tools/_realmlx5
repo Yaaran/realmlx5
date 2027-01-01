@@ -1,0 +1,74 @@
+#compdef realmlx5
+# SPDX-License-Identifier: Apache-2.0
+# zsh completion for realmlx5: its commands, and the ports the driver runs where a command takes one.
+# Installed as /usr/local/share/zsh/site-functions/_realmlx5, which zsh searches by default.
+_realmlx5_ports() {
+  local -a names
+  names=(${(f)"$(command realmlx5 ports 2>/dev/null)"})
+  _describe -t ports 'port' names
+}
+_realmlx5() {
+  local -a commands
+  commands=(
+    'help:list every command'
+    'version:the tool, the driver installed and the driver loaded'
+    'ports:the names of the ports this driver runs'
+    'show:link, error correction, flow control, priorities, temperature, congestion'
+    'stats:per-queue counts of the system'"'"'s own traffic'
+    'rdma:RDMA rate of each function; queue pairs (qp) and holders (procs)'
+    'sriov:virtual functions: report, list, create, remove, settings'
+    'recover:quarantined ports: state, recover one, automatic recovery'
+    'dcqcn:the card'"'"'s RoCE congestion settings'
+    'set:the driver'"'"'s registry settings'
+    'check:what Apple'"'"'s RDMA library sees of the card'
+    'pause:pause frames for the whole link'
+    'pfc:flow control by priority'
+    'prio:which traffic class a priority uses'
+    'ets:each traffic class'"'"'s share'
+    'speed:the speeds offered'
+    'autoneg:autonegotiation on or off'
+    'fec:error correction for the running speed'
+    'link:the port'"'"'s administrative state'
+    'cc:RoCE congestion control for a priority'
+    'wol:wake on LAN'
+    'pin:who wires memory registered with ibv_reg_mr'
+    'odp:memory that is not pinned (paged registrations)'
+    'reg:one register as the device returns it'
+    'caps:one page of the card'"'"'s capabilities'
+    'bond:a link aggregate in the system'"'"'s network configuration'
+    'hairpin:forwarding inside the card'
+  )
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'realmlx5 command' commands
+    return
+  fi
+  case $words[2] in
+    show|stats|dcqcn|reg|caps|pause|pfc|prio|ets|speed|autoneg|fec|link|cc)
+      (( CURRENT == 3 )) && _realmlx5_ports ;;
+    recover)
+      (( CURRENT == 3 )) && { _realmlx5_ports; _values 'other' auto }
+      (( CURRENT == 4 )) && [[ $words[3] == auto ]] && _values 'automatic recovery' on off ;;
+    rdma)
+      (( CURRENT == 3 )) && _values 'what' 'qp[every queue pair and its owner]' 'procs[every process holding the device]' ;;
+    sriov)
+      if (( CURRENT == 3 )); then
+        _values 'what' list create remove mac link vlan spoofcheck rate
+        _realmlx5_ports
+      elif (( CURRENT == 4 )) && [[ $words[3] != list ]]; then
+        _realmlx5_ports
+      elif [[ $words[3] == create ]] && (( CURRENT >= 6 )); then
+        _values 'owner' host guest reserved
+      fi ;;
+    odp)
+      (( CURRENT == 3 )) && { _values 'what' above budget table chunk ahead prefault log on off; _realmlx5_ports } ;;
+    pin)
+      (( CURRENT == 3 )) && _values 'who' driver apple ;;
+    wol)
+      (( CURRENT == 3 )) && _values 'what' off magic ;;
+    check)
+      _arguments '--require-gid[fail unless a port is active with a RoCE v2 address]' '--provider[the provider library]:file:_files' ;;
+    set)
+      _arguments '--interface[the port]:port:_realmlx5_ports' '--queues[queue settings]' '--rx-prep[receive preparation]' ;;
+  esac
+}
+_realmlx5 "$@"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The record the driver keeps for each posted work request until its
 // completion arrives, and the ring of them.
 #pragma once

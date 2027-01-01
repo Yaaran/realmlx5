@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Original lab tool: sets one of the native driver's run-time knobs through
  * the registry (root). No device I/O, no reinstall, no reboot.
  *
@@ -9,6 +10,21 @@
  *       1: the card merges received TCP/IPv4 segments itself, beside the
  *       driver's own merging; 0 (as at start, and again after an MTU change):
  *       the driver's merging alone. Changed on the running port.
+ *   realmlx5 set [--interface enN] RealMLX5EthCqeCompression 0|1|2
+ *       Compressed receive completions on the software-merge queues: 0 none,
+ *       1 the layout the card prefers, 2 the basic layout (as at start).
+ *       Taken when the queues are next created: the interface down and up.
+ *   realmlx5 set [--interface enN] RealMLX5EthTxDirect 0|1
+ *       1: each send queue is serviced on its own, and a sending thread
+ *       posts its own frame (the default); 0: one pass over all of them
+ *       at a time.
+ *   realmlx5 set [--interface enN] RealMLX5EthTxWorkers 0..8
+ *       threads that take send completions and post queued frames, apart
+ *       from the receive thread; needs RealMLX5EthTxDirect 1.
+ *       (both taken when the interface next goes down and up)
+ *   realmlx5 set [--interface enN] RealMLX5EthTxWaitMicroseconds 0..5000
+ *       how long a sender whose queue is full is held for room before the
+ *       frame is refused; 0 refuses at once. Applies immediately.
  *   realmlx5 set [--interface enN|mcrdmaN] RealMLX5EthRssQueues 1..32
  *   realmlx5 set [--interface enN|mcrdmaN] RealMLX5EthTssQueues 1..32
  *   realmlx5 set [--interface enN|mcrdmaN] RealMLX5EthRxWorkers 1..16
@@ -31,6 +47,8 @@
  * interface name is required, and every request must match exactly one native
  * service. Prints the selected function and the driver's resulting registry
  * values for the campaign log. */
+#include "realmlx5_sriov.h"
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <ctype.h>
@@ -158,7 +176,11 @@ static void usage(void) {
             "At Ethernet stage off: RealMLX5EthRssQueues and RealMLX5EthTssQueues 1..32,\n"
             "RealMLX5EthRxWorkers 1..%u (at most the receive queue count).\n"
             "Experimental: RealMLX5EthRxPrepareMode 0..3 (1: timing, 2: parallel, 3: both).\n"
-            "A change needs root; without KEY VALUE the tool only prints values.\n",
+            "A change needs root; without KEY VALUE the tool only prints values.\n"
+            "       realmlx5 set --boot [KEY [VALUE|default]]\n"
+            "Settings read once when the driver starts, kept in the machine's non-volatile\n"
+            "variables and used from the next restart: RealMLX5SriovVfs 0..6,\n"
+            "RealMLX5SriovVfVectors and RealMLX5SriovPfVectors 0..64 (SR-IOV build only).\n",
             MAX_RX_WORKERS);
 }
 
@@ -374,7 +396,104 @@ static void show(io_service_t service, const char *key) {
     CFRelease(value);
 }
 
+/* realmlx5 set --boot: the settings the driver reads once at start. They are
+ * kept as non-volatile variables named as the setting, digits only; the
+ * driver uses one it finds in place of its personality's value. Nothing is
+ * sent to the driver: the change is for the next restart. */
+static int boot_settings(int argc, char **argv) {
+    static const struct {
+        const char *name;
+        unsigned most;
+    } known[] = {{"RealMLX5SriovVfs", 6},
+                 {"RealMLX5SriovVfVectors", 64},
+                 {"RealMLX5SriovPfVectors", 64},
+                 /* Text, not a number (most 0): the virtual functions made
+                  * each time the driver starts, as the arguments of `realmlx5
+                  * sriov create` after the port, "6 guest" for one. */
+                 {"RealMLX5SriovAtStart", 0}};
+    const unsigned count = sizeof(known) / sizeof(known[0]);
+    io_registry_entry_t options = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/options");
+    if (!options) {
+        fprintf(stderr, "The non-volatile variables are not available.\n");
+        return 1;
+    }
+    int result = 0;
+    if (argc <= 1) {
+        for (unsigned i = 0; i < count; ++i) {
+            char text[72] = "";
+            CFStringRef key = CFStringCreateWithCString(kCFAllocatorDefault, known[i].name, kCFStringEncodingUTF8);
+            CFTypeRef value = IORegistryEntryCreateCFProperty(options, key, kCFAllocatorDefault, 0);
+            if (value && CFGetTypeID(value) == CFDataGetTypeID()) {
+                CFIndex bytes = CFDataGetLength((CFDataRef)value);
+                if (bytes > (CFIndex)sizeof(text) - 1) bytes = sizeof(text) - 1;
+                memcpy(text, CFDataGetBytePtr((CFDataRef)value), (size_t)bytes);
+            } else if (value && CFGetTypeID(value) == CFStringGetTypeID())
+                CFStringGetCString((CFStringRef)value, text, sizeof(text), kCFStringEncodingUTF8);
+            if (argc == 0 || !strcmp(argv[0], known[i].name))
+                printf("%s: %s\n", known[i].name, value ? text : "not set (the build's default)");
+            if (value) CFRelease(value);
+            CFRelease(key);
+        }
+    } else {
+        unsigned index = count;
+        for (unsigned i = 0; i < count; ++i)
+            if (!strcmp(argv[0], known[i].name)) index = i;
+        const bool clear = !strcmp(argv[1], "default");
+        const bool words = index < count && !known[index].most;
+        char *end = NULL;
+        const unsigned long number = clear || words ? 0 : strtoul(argv[1], &end, 10);
+        /* The text of a setting that is one: every argument after the name. */
+        char digits[64] = "";
+        uint64_t command = 0;
+        bool fits = true;
+        if (words && !clear)
+            for (int i = 1; i < argc; ++i) {
+                const size_t used = strlen(digits);
+                if (used + strlen(argv[i]) + 2 > sizeof(digits)) {
+                    fits = false;
+                    break;
+                }
+                snprintf(digits + used, sizeof(digits) - used, "%s%s", i > 1 ? " " : "", argv[i]);
+            }
+        if (index == count || (!words && argc != 2) || (clear && argc != 2) ||
+            (!clear && !words && (!*argv[1] || *end || number > known[index].most)) ||
+            (!clear && words && (!fits || !realmlx5_sriov_at_start(digits, strlen(digits), &command)))) {
+            fprintf(stderr, "Not a start setting or not a value for it: %s %s\n", argv[0], argv[1]);
+            result = 2;
+        } else {
+            if (!words) snprintf(digits, sizeof(digits), "%lu", number);
+            CFStringRef name = CFStringCreateWithCString(kCFAllocatorDefault, known[index].name, kCFStringEncodingUTF8);
+            CFStringRef value = CFStringCreateWithCString(kCFAllocatorDefault, digits, kCFStringEncodingUTF8);
+            kern_return_t status = clear ? IORegistryEntrySetCFProperty(options, CFSTR("IONVRAM-DELETE-PROPERTY"), name)
+                                         : IORegistryEntrySetCFProperty(options, name, value);
+            /* Clearing one that was never set is not a failure. */
+            if (clear && status == kIOReturnNotFound) status = KERN_SUCCESS;
+            if (status == KERN_SUCCESS)
+                (void)IORegistryEntrySetCFProperty(options, CFSTR("IONVRAM-FORCESYNCNOW-PROPERTY"), name);
+            if (status != KERN_SUCCESS) {
+                fprintf(stderr, "Could not change %s (0x%x); a change needs root.\n", known[index].name, status);
+                result = 1;
+            } else if (clear)
+                printf("%s: back to the build's default from the next restart\n", known[index].name);
+            else
+                printf("%s: %s from the next restart\n", known[index].name, digits);
+            CFRelease(value);
+            CFRelease(name);
+        }
+    }
+    IOObjectRelease(options);
+    return result;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--boot")) {
+        /* A name and a value, or a name and the words of a setting that is text. */
+        if (argc > 4 && strcmp(argv[2], "RealMLX5SriovAtStart")) {
+            usage();
+            return 2;
+        }
+        return boot_settings(argc - 2, argv + 2);
+    }
     const char *keys[] = {"RealMLX5MaxReadRequestBytes",
                           "RealMLX5RelaxedOrdering",
                           "RealMLX5AckRequestEveryPacket",
@@ -402,7 +521,37 @@ int main(int argc, char **argv) {
                           "RealMLX5EthRxWorkers",
                           "RealMLX5EthRxPrepareMode",
                           "RealMLX5EthernetProfile",
-                          "RealMLX5EthLroHardware"};
+                          "RealMLX5EthLroHardware",
+                          "RealMLX5EthProfileQueues",
+                          "RealMLX5EthRxTicketRounds",
+                          "RealMLX5EthRxWakePending",
+                          "RealMLX5EthTxHandoff",
+                          "RealMLX5EthTxSingleCopy",
+                          "RealMLX5EthRxOwnInput",
+                          "RealMLX5EthTxFullQuiet",
+                          "RealMLX5EthTxFlowSpread",
+                          "RealMLX5EthTxSlotReuse",
+                          "RealMLX5EthTxNoCopy",
+                          "RealMLX5EthTxNoCopyMapMegabytes",
+                          "RealMLX5EthTxNoCopyPieces",
+                          "RealMLX5EthTxNoCopySingleMin",
+                          "RealMLX5SriovProbeTest",
+                          "RealMLX5EthChannelSpare0",
+                          "RealMLX5EthTxPollMicroseconds",
+                          "RealMLX5EthChannels",
+                          "RealMLX5EthRxLoanMinBytes",
+                          "RealMLX5EthRxLoanPieceBytes",
+                          "RealMLX5EthRxCqPeriodMicroseconds",
+                          "RealMLX5EthRxCqCount",
+                          "RealMLX5EthTxCqPeriodMicroseconds",
+                          "RealMLX5EthTxCqCount",
+                          "RealMLX5EthRxOutOfBufferRead",
+                          "RealMLX5EthCqeCompression",
+                          "RealMLX5KernelBlueFlameBytes",
+
+                          "RealMLX5EthTxDirect",
+                          "RealMLX5EthTxWorkers",
+                          "RealMLX5EthTxWaitMicroseconds"};
     const unsigned key_count = sizeof(keys) / sizeof(keys[0]);
     const char *stage_names[] = {"off", "probe", "queues", "rx-test", "frame-test", "ip"};
     const char *wanted = NULL;
@@ -427,10 +576,25 @@ int main(int argc, char **argv) {
     if (system_owned(service) && remaining == 2) {
         const bool device_wide =
             !strcmp(argv[first], "RealMLX5MaxReadRequestBytes") || !strcmp(argv[first], "RealMLX5RelaxedOrdering") ||
-            !strcmp(argv[first], "RealMLX5AckRequestEveryPacket") || !strcmp(argv[first], "RealMLX5EthLroHardware");
-        if (!device_wide) {
+            !strcmp(argv[first], "RealMLX5AckRequestEveryPacket") || !strcmp(argv[first], "RealMLX5EthLroHardware") ||
+            !strcmp(argv[first], "RealMLX5EthRxTicketRounds") || !strcmp(argv[first], "RealMLX5EthRxWakePending") ||
+            !strcmp(argv[first], "RealMLX5EthTxHandoff") || !strcmp(argv[first], "RealMLX5EthTxSingleCopy") ||
+            !strcmp(argv[first], "RealMLX5EthRxOwnInput") || !strcmp(argv[first], "RealMLX5EthTxFullQuiet") ||
+            !strcmp(argv[first], "RealMLX5EthTxFlowSpread") || !strcmp(argv[first], "RealMLX5EthTxSlotReuse") ||
+            !strcmp(argv[first], "RealMLX5EthTxNoCopy") || !strcmp(argv[first], "RealMLX5EthTxNoCopyMapMegabytes") ||
+            !strcmp(argv[first], "RealMLX5EthTxNoCopyPieces") || !strcmp(argv[first], "RealMLX5EthTxNoCopySingleMin") ||
+            !strcmp(argv[first], "RealMLX5SriovProbeTest") || !strcmp(argv[first], "RealMLX5EthChannelSpare0") ||
+            !strcmp(argv[first], "RealMLX5EthTxPollMicroseconds") || !strcmp(argv[first], "RealMLX5EthChannels") ||
+            !strcmp(argv[first], "RealMLX5EthRxLoanMinBytes") || !strcmp(argv[first], "RealMLX5EthRxLoanPieceBytes") ||
+            !strncmp(argv[first], "RealMLX5EthRxCq", 15) || !strcmp(argv[first], "RealMLX5EthProfileQueues") ||
+            !strcmp(argv[first], "RealMLX5EthRxOutOfBufferRead") || !strcmp(argv[first], "RealMLX5EthCqeCompression") ||
+            !strcmp(argv[first], "RealMLX5KernelBlueFlameBytes");
+        /* The send path's settings are per port and a managed port takes them. */
+        const bool send_setting = !strncmp(argv[first], "RealMLX5EthTx", 13);
+        if (!device_wide && !send_setting) {
             fputs("Managed enN: only RealMLX5MaxReadRequestBytes, RealMLX5RelaxedOrdering, "
-                  "RealMLX5AckRequestEveryPacket and RealMLX5EthLroHardware are writable\n",
+                  "RealMLX5AckRequestEveryPacket, RealMLX5EthLroHardware, RealMLX5EthRxTicketRounds, "
+                  "RealMLX5EthProfileQueues, RealMLX5EthRxOutOfBufferRead and RealMLX5EthCqeCompression are writable\n",
                   stderr);
             IOObjectRelease(service);
             return 2;
@@ -447,6 +611,17 @@ int main(int argc, char **argv) {
         int index = -1;
         for (unsigned i = 0; i < key_count; ++i)
             if (!strcmp(argv[first], keys[i])) index = (int)i;
+#if !REALMLX5_DEBUG
+        /* Test settings: a debug build of the driver and of this tool takes them. */
+        if (index >= 0 &&
+            (!strcmp(argv[first], "RealMLX5EthTxNoCopyPieces") ||
+             !strcmp(argv[first], "RealMLX5EthTxNoCopySingleMin") || !strcmp(argv[first], "RealMLX5SriovProbeTest") ||
+             !strcmp(argv[first], "RealMLX5EthLroTestFaultOnce"))) {
+            fputs("A test setting: only a debug build takes it\n", stderr);
+            IOObjectRelease(service);
+            return 2;
+        }
+#endif
         if (index < 0) {
             fputs("Unknown key\n", stderr);
             IOObjectRelease(service);
@@ -485,6 +660,17 @@ int main(int argc, char **argv) {
                 return 2;
             }
             cf = !strcmp(argv[first + 1], "1") ? kCFBooleanTrue : kCFBooleanFalse;
+        } else if (!strcmp(keys[index], "RealMLX5EthCqeCompression")) {
+            const char *text = argv[first + 1];
+            if (strcmp(text, "0") && strcmp(text, "1") && strcmp(text, "2")) {
+                fputs("RealMLX5EthCqeCompression must be 0 (none), 1 (the card's layout) or 2 (basic layout)\n",
+                      stderr);
+                CFRelease(key);
+                IOObjectRelease(service);
+                return 2;
+            }
+            const int number = text[0] - '0';
+            cf = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &number);
         } else if (!strcmp(keys[index], "RealMLX5EthernetProfile")) {
             if (strcmp(argv[first + 1], "performance") && strcmp(argv[first + 1], "none")) {
                 fputs("Profile must be performance or none\n", stderr);
@@ -518,7 +704,8 @@ int main(int argc, char **argv) {
                              : (index == 10 || index == 11 || index == 12 || index == 13 || index == 18 ||
                                 index == 19 || index == 20 || index == 21)
                                  ? (value <= 1)
-                                 : value <= 0xffffffffull);
+                                 /* The test value alone carries a word in its upper half. */
+                                 : (value <= 0xffffffffull || !strcmp(argv[first], "RealMLX5SriovProbeTest")));
             if (!ok) {
                 fputs("Bad value\n", stderr);
                 CFRelease(key);
@@ -598,6 +785,11 @@ int main(int argc, char **argv) {
     show(service, "RealMLX5EthRxRetryDrops");
     show(service, "RealMLX5EthRxLastStopDropped");
     show_tx_pressure(service);
+    show(service, "RealMLX5EthTxDirect");
+    show(service, "RealMLX5EthTxDirectActive");
+    show(service, "RealMLX5EthTxWorkers");
+    show(service, "RealMLX5EthTxWorkersActive");
+    show(service, "RealMLX5EthTxWaitMicroseconds");
     show(service, "RealMLX5EthLro");
     show(service, "RealMLX5EthLroExperimental");
     show(service, "RealMLX5EthLroLocal");
@@ -614,6 +806,12 @@ int main(int argc, char **argv) {
     show(service, "RealMLX5EthLroTestFaultOnce");
     show(service, "RealMLX5EthLroSoftware");
     show(service, "RealMLX5EthLroHardware");
+    show(service, "RealMLX5EthCqeCompression");
+    show(service, "RealMLX5EthCqeCompressionCap");
+    show(service, "RealMLX5EthCqeCompressionActive");
+    show(service, "RealMLX5EthRxCqeBlocks");
+    show(service, "RealMLX5EthRxCqeBlockPackets");
+    show(service, "RealMLX5EthRxCqeBlocksRefused");
     show(service, "RealMLX5EthRxHwLroAggregates");
     show(service, "RealMLX5EthRxHwLroSegments");
     show(service, "RealMLX5EthRxHwLroRejected");

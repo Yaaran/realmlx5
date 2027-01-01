@@ -25,8 +25,50 @@ int main() {
     bad.identity = 0x10191234;
     CHECK(inspect(bad, d) == Error::wrong_device); // not the vendor
     bad = r;
-    bad.identity = 0x101815b3;
-    CHECK(inspect(bad, d) == Error::wrong_device); // a virtual function
+    bad.identity = 0x101215b3;
+    CHECK(inspect(bad, d) == Error::wrong_device); // Connect-IB's virtual function: not an Ethernet card
+    for (const uint16_t device : pci_virtual_devices) {
+        bad = r;
+        bad.identity = (uint32_t(device) << 16) | 0x15b3u;
+        CHECK(inspect(bad, d) == Error::none);
+        CHECK(pci_device_virtual(device));
+    }
+    for (const uint16_t device : pci_devices)
+        CHECK(!pci_device_virtual(device));
+    // Every id the driver attaches to has a name, and no other has.
+    for (const uint16_t device : pci_devices)
+        CHECK(pci_device_name(device) != nullptr);
+    for (const uint16_t device : pci_virtual_devices)
+        CHECK(pci_device_name(device) != nullptr);
+    CHECK(pci_device_name(0x1012) == nullptr);
+    CHECK(pci_device_name(0x1023) == nullptr);
+    // A pool of 32 for two ports, eight kept for bridges: four virtual
+    // functions of three leave six each, six leave three, none leave
+    // twelve; no pool, no limit; never under three, never over the ceiling.
+    CHECK(sriov_vector_share(32, 2, 4, 3, 18) == 5);
+    CHECK(sriov_vector_share(32, 2, 6, 3, 18) == 3);
+    CHECK(sriov_vector_share(32, 2, 0, 3, 18) == 11);
+    CHECK(sriov_vector_share(0, 2, 6, 3, 18) == 18);
+    CHECK(sriov_vector_share(32, 2, 6, 8, 18) == 3);
+    CHECK(sriov_vector_share(512, 1, 6, 8, 18) == 18);
+    CHECK(sriov_vf_vectors(32, 10, 4, 3) == 3);
+    CHECK(sriov_vf_vectors(32, 10, 5, 3) == 2);
+    CHECK(sriov_vf_vectors(32, 10, 6, 3) == 2);
+    CHECK(sriov_vf_vectors(32, 22, 6, 3) == 2);
+    CHECK(sriov_vf_vectors(0, 10, 6, 3) == 3);
+    CHECK(sriov_vf_vectors(512, 36, 6, 8) == 8);
+    {
+        // An address made up for a virtual function: the same from the same
+        // seed, another from another, and one a port may use.
+        const uint8_t seed[] = {1, 2, 3, 4, 5, 6, 7, 8}, other[] = {1, 2, 3, 4, 5, 6, 7, 9};
+        uint8_t a[6], b[6], c[6];
+        derived_mac(seed, sizeof(seed), a);
+        derived_mac(seed, sizeof(seed), b);
+        derived_mac(other, sizeof(other), c);
+        CHECK(!memcmp(a, b, 6));
+        CHECK(memcmp(a, c, 6));
+        CHECK((a[0] & 3) == 2 && (c[0] & 3) == 2);
+    }
     for (const uint16_t device : pci_devices) {
         bad = r;
         bad.identity = (uint32_t(device) << 16) | 0x15b3u;

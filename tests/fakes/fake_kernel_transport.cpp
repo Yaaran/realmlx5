@@ -33,7 +33,10 @@ static void read_match_action(const uint8_t *in, cx5_test::Simulation::MatchFte 
 IOReturn Buffer::allocate(IOMapper *, uint64_t bytes) {
     assert(!cpu && bytes);
     if (bytes > max_allocation_bytes) return kIOReturnBadArgument;
-    if (bytes == sim.fail_buffer_allocate_bytes) return kIOReturnNoMemory;
+    if (bytes == sim.fail_buffer_allocate_bytes) {
+        if (!sim.fail_buffer_allocate_after) return kIOReturnNoMemory;
+        --sim.fail_buffer_allocate_after;
+    }
     size = (bytes + 16383) & ~uint64_t(16383);
     cpu = static_cast<uint8_t *>(calloc(1, size));
     assert(cpu);
@@ -55,6 +58,15 @@ IOReturn Buffer::release() {
     *this = {};
     return kIOReturnSuccess;
 }
+void Transport::await_memory() {}
+
+size_t Transport::system_seed(uint8_t *seed, size_t bytes) const {
+    if (!seed || bytes < 8) return 0;
+    for (unsigned i = 0; i < 8; ++i)
+        seed[i] = uint8_t(i + 1);
+    return 8;
+}
+
 IOReturn Transport::attach(IOPCIDevice *, IOService *) {
     return kIOReturnSuccess;
 }
@@ -671,6 +683,10 @@ bool Transport::execute(const uint8_t *in, size_t in_bytes, uint8_t *out, size_t
             out[16 + 35] = 19;
             cx5::write_be32(out + 16 + 40, 0x0f80);
             out[16 + 33] = uint8_t(sim.icm_rewrite_log);
+            if (sim.icm_pattern_log) { // a card with steering format 1: memory for rewrite patterns too
+                cx5::write_be32(out + 16 + 56, 0x2a40);
+                out[16 + 39] = uint8_t(sim.icm_pattern_log);
+            }
             break;
         }
         if (cx5::read_be32(in + 4) == ((3 << 1) | 1)) { // atomics
@@ -715,6 +731,7 @@ bool Transport::execute(const uint8_t *in, size_t in_bytes, uint8_t *out, size_t
         cx5::set_bits(out + 16, 4096, 0x3DB, 5, sim.eth_log_max_wq_sz);
         cx5::set_bits(out + 16, 4096, 0x393, 5, sim.eth_log_max_rqt_size);
         cx5::set_bits(out + 16, 4096, 0x5BF, 1, sim.eth_cqe_compression);
+        cx5::set_bits(out + 16, 4096, 0x5B0, 1, sim.eth_cqe_compression_enhanced);
         cx5::set_bits(out + 16, 4096, 0x5C0, 16, sim.eth_cqe_compression_timeout);
         cx5::set_bits(out + 16, 4096, 0x5D0, 16, sim.eth_cqe_compression_max);
         break;

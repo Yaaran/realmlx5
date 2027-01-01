@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 /* A process's own firmware command channel on a realmlx5 port. Any account
  * may open one, as any Linux process that can open the RDMA device may make
@@ -292,8 +293,11 @@ static inline kern_return_t realmlx5_devx_steering(struct realmlx5_devx *devx, u
 /* Steering memory, for a connection that has the capability above: a piece
  * of the device's own memory in which the process writes the entries of flow
  * tables it owns, as rdma-core's software steering does. `kind` 0 is for
- * entries, 1 for header rewriting; the size is a power of two and a whole
- * number of the device's blocks. The driver chooses where it lies. The piece
+ * entries, 1 for header rewriting, 2 for the patterns of header rewriting
+ * (a card with steering format 1 or later, ConnectX-6 Dx on: refused where
+ * the device has no such memory, and by a driver that knows two kinds); the
+ * size is a power of two and a whole number of the device's blocks. The
+ * driver chooses where it lies. The piece
  * is the connection's object: REALMLX5_DEVX_DESTROY with the handle frees it.
  * The same connection may then also issue the flow table, flow group, flow
  * entry, packet reformat, modify header and steering sync commands, for
@@ -302,7 +306,7 @@ static inline kern_return_t realmlx5_devx_steering(struct realmlx5_devx *devx, u
  * the first every frame meets: frames reach a connection's tables through
  * realmlx5_devx_match_add_action (received) and realmlx5_devx_transmit_add
  * (sent). */
-enum { REALMLX5_DEVX_ICM_ENTRIES = 0, REALMLX5_DEVX_ICM_REWRITE = 1 };
+enum { REALMLX5_DEVX_ICM_ENTRIES = 0, REALMLX5_DEVX_ICM_REWRITE = 1, REALMLX5_DEVX_ICM_PATTERN = 2 };
 static inline kern_return_t realmlx5_devx_icm_alloc(struct realmlx5_devx *devx, uint32_t kind, uint32_t log_bytes,
                                                     uint32_t *status, uint32_t *handle, uint64_t *address) {
     uint64_t in[2] = {kind, log_bytes}, out[3] = {REALMLX5_DEVX_FAILED, 0, 0};

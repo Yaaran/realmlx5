@@ -1,11 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "kernel_transport.hpp"
+#include <sys/sysctl.h>
 
 namespace cx5_native {
+bool Transport::absent() const {
+    if (!pci_) return true;
+    // The class and subclass, the top half of the word at 8.
+    return ids_recorded_ ? pci_->configRead16(10) == 0xffff : pci_->configRead16(0) == 0xffff;
+}
+
 bool Transport::detached() const {
     // isInactive also covers logical IOService termination with the card still
     // present: it rejects new IO in ready(), but cannot authorize unpinning.
     if (asleep) return false;
-    return !pci_ || reset_done_ || pci_->configRead16(0) == 0xffff;
+    return !pci_ || reset_done_ || absent();
 }
 
 bool Transport::write64(uint64_t offset, uint64_t value) {
@@ -116,13 +124,39 @@ bool Transport::write_blueflame(uint64_t offset, const uint8_t *wqe) {
         bf_map_->getLength() < 128 || offset - bf_base_ > bf_map_->getLength() - 128)
         return false;
     auto *destination = reinterpret_cast<volatile uint64_t *>(bf_map_->getVirtualAddress() + offset - bf_base_);
-    // The complete 64-byte WQEBB is followed by zero padding up to one
-    // Apple-Silicon cache line. DS still describes the original WQE.
-    // Volatile scalar stores preserve width; this kernel uses no SIMD.
-    for (unsigned i = 0; i < 16; ++i) {
-        uint64_t word = 0;
-        if (i < 8) __builtin_memcpy(&word, wqe + i * 8, 8);
-        destination[i] = word;
+    if (!bf_block_) {
+        // Once: the write is one cache line of this processor's, whatever
+        // machine the kernel runs on.
+        int64_t line = 0;
+        size_t size = sizeof(line);
+        bf_block_ = !sysctlbyname("hw.cachelinesize", &line, &size, nullptr, 0) && line == 128 ? 128 : 64;
+    }
+    if (bf_block_ == 128) {
+        // The complete 64-byte WQEBB is followed by zero padding up to one
+        // Apple-Silicon cache line. DS still describes the original WQE.
+        // Volatile scalar stores preserve width; this kernel uses no SIMD.
+        for (unsigned i = 0; i < 16; ++i) {
+            uint64_t word = 0;
+            if (i < 8) __builtin_memcpy(&word, wqe + i * 8, 8);
+            destination[i] = word;
+        }
+    } else {
+        // One 64-byte block in four pair stores with nothing between them
+        // and no padding behind it. On cores with 64-byte lines the card now
+        // and then missed a doorbell written as sixteen single stores over
+        // 128 bytes: the last request of a burst then never left.
+        uint64_t w[8];
+        __builtin_memcpy(w, wqe, sizeof(w));
+#if defined(__arm64__) || defined(__aarch64__)
+        __asm__ volatile("stp %1, %2, [%0]\n\tstp %3, %4, [%0, #16]\n\tstp %5, %6, [%0, #32]\n\tstp %7, %8, [%0, #48]"
+                         :
+                         : "r"(destination), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]), "r"(w[4]), "r"(w[5]),
+                           "r"(w[6]), "r"(w[7])
+                         : "memory");
+#else
+        for (unsigned i = 0; i < 8; ++i)
+            destination[i] = w[i];
+#endif
     }
     // Flush the WC stores before the provider lock can be released or another
     // QP uses this shared UAR. Existing WQE/DBR publication barriers remain.

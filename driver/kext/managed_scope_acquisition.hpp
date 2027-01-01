@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Reading, in a bounded number of steps, the evidence that says which
 // physical port and module each PCI function of a card owns; the decoding is
 // in managed_scope_evidence.hpp.
@@ -140,7 +141,7 @@ struct ScopeAcquisitionOutput {
 
 inline bool acquisition_context_valid(const ScopeAcquisitionInput &input) {
     return input.current && input.owner != nullptr && valid_epoch(input.epoch) && input.round != 0 &&
-           valid_location(input.location) && validate_pci_evidence(input.sharing) == ScopeError::none &&
+           valid_location(input.location, input.board) && validate_pci_evidence(input.sharing) == ScopeError::none &&
            board_known(input.board);
 }
 
@@ -300,7 +301,10 @@ inline bool mpir_matches(const MpirEvidence &m, const PciFunctionIdentity &pci) 
     return (!m.bus && !m.device) || (m.bus == pci.bus && m.device == pci.device);
 }
 
-inline bool decode_mpein(const RawCommandResult &r, MpeinEvidence &out, ScopeReport *report = nullptr) {
+// `alone` is the single-function case, where the card may have any number of
+// physical functions: one port, or more than this driver holds.
+inline bool decode_mpein(const RawCommandResult &r, MpeinEvidence &out, ScopeReport *report = nullptr,
+                         bool alone = false) {
     out = MpeinEvidence{};
     if (check_command(r, 0x0805u, 1u, 64u, 64u, 0x9050u) != ScopeError::none) return false;
     uint32_t endpoint = 0, pfs = 0, vfs = 0, bdf0 = 0;
@@ -313,7 +317,7 @@ inline bool decode_mpein(const RawCommandResult &r, MpeinEvidence &out, ScopeRep
         report->vfs = uint16_t(vfs);
         report->bdf0 = uint16_t(bdf0);
     }
-    if (endpoint != 0u || pfs != 2u) return false;
+    if (endpoint != 0u || (!alone && pfs != 2u)) return false;
     MpeinEvidence value{};
     value.advertised = true;
     value.observed = true;
@@ -325,7 +329,8 @@ inline bool decode_mpein(const RawCommandResult &r, MpeinEvidence &out, ScopeRep
     return true;
 }
 
-inline bool decode_ppcr(const RawCommandResult &r, PpcrEvidence &out, ScopeReport *report = nullptr) {
+inline bool decode_ppcr(const RawCommandResult &r, PpcrEvidence &out, ScopeReport *report = nullptr,
+                        bool alone = false) {
     out = PpcrEvidence{};
     if (check_command(r, 0x0805u, 1u, 32u, 32u, 0x504cu) != ScopeError::none) return false;
     uint32_t asym_supported = 0, asym_enable = 0;
@@ -345,7 +350,13 @@ inline bool decode_ppcr(const RawCommandResult &r, PpcrEvidence &out, ScopeRepor
         report->aggregate = uint8_t(aggregated);
         report->asymmetric = asym_supported ? uint8_t(asym_enable) : 0u;
     }
-    if (p_type != 0u || plane != 0u || num_planes != 0u || aggregated != 0u) return false;
+    // A function examined alone may be one plane of an aggregated port (a
+    // ConnectX-7 whose port is carried by two PCI functions reports plane 1
+    // of aggregate 1): the other plane is not this driver's to prove
+    // anything about, and Linux changes the MTU through one function
+    // without reading this register. The pair path still wants a plain
+    // port.
+    if (p_type != 0u || (!alone && (plane != 0u || num_planes != 0u || aggregated != 0u))) return false;
     PpcrEvidence value{};
     value.advertised = true;
     value.observed = true;
@@ -367,15 +378,21 @@ inline bool acquisition_location_equal(const PciFunctionIdentity &a, const PciFu
 
 inline bool acquisition_sharing_equal(const PciSharingEvidence &a, const PciSharingEvidence &b) {
     return a.complete == b.complete && a.sriov_present == b.sriov_present && a.vf_enable == b.vf_enable &&
-           a.num_vfs == b.num_vfs && a.sriov_offset == b.sriov_offset && a.capability_count == b.capability_count;
+           a.num_vfs == b.num_vfs && a.sriov_offset == b.sriov_offset && a.capability_count == b.capability_count &&
+           a.own_vfs == b.own_vfs;
 }
 
 // Validate the complete aggregate before promotion so forged or internally
 // contradictory state cannot be published as a successful acquisition.
 inline bool acquisition_output_consistent(const ScopeAcquisitionOutput &o) {
-    if (!o.complete || !o.current || !o.owner || !valid_epoch(o.epoch) || o.round == 0 || !valid_location(o.location) ||
-        validate_pci_evidence(o.sharing) != ScopeError::none || !board_known(o.board))
+    if (!o.complete || !o.current || !o.owner || !valid_epoch(o.epoch) || o.round == 0 ||
+        !valid_location(o.location, o.board) || validate_pci_evidence(o.sharing) != ScopeError::none ||
+        !board_known(o.board))
         return false;
+    // A function held alone: the card's count of functions and the bus and
+    // device numbers firmware saw are not compared with the registry's (see
+    // managed_scope_single.hpp).
+    const bool alone = single_function(o.board);
     if (!o.caps_mcam_advertised || !o.caps_pcam_advertised) return false;
     if (!o.mcam.observed || !o.pcam.observed) return false;
     uint32_t bit = 0;
@@ -409,7 +426,7 @@ inline bool acquisition_output_consistent(const ScopeAcquisitionOutput &o) {
     if (o.mcam.mpir) {
         if (!o.mpir.advertised || !o.mpir.observed || o.mpir.socket_direct || o.mpir.host_buses != 0u ||
             o.mpir.sd_group != 0u || o.mpir.lp_msb > 3u || (!o.mpir.lp_msb_supported && o.mpir.lp_msb) ||
-            !mpir_matches(o.mpir, o.location) || o.mpir.lp_msb_supported != o.mcam.lp_msb_supported ||
+            (!alone && !mpir_matches(o.mpir, o.location)) || o.mpir.lp_msb_supported != o.mcam.lp_msb_supported ||
             o.mpir.host_id_supported != o.mcam.host_id_supported)
             return false;
         if (!o.mpir.host_id_supported && o.mpir.host_index != 0u) return false;
@@ -427,10 +444,11 @@ inline bool acquisition_output_consistent(const ScopeAcquisitionOutput &o) {
     }
 
     if (o.mcam.mpein) {
-        if (!o.mpein.advertised || !o.mpein.observed || o.mpein.endpoint_type != 0u || o.mpein.num_of_pfs != 2u)
+        if (!o.mpein.advertised || !o.mpein.observed || o.mpein.endpoint_type != 0u ||
+            (!alone && o.mpein.num_of_pfs != 2u))
             return false;
         const uint16_t expected_bdf0 = uint16_t((uint16_t(o.location.bus) << 8) | (uint16_t(o.location.device) << 3));
-        if (o.mpein.bdf0 != expected_bdf0) return false;
+        if (!alone && o.mpein.bdf0 != expected_bdf0) return false;
     } else if (o.mpein.advertised || o.mpein.observed || o.mpein.endpoint_type != 0u || o.mpein.num_of_pfs != 0u ||
                o.mpein.num_of_vfs != 0u || o.mpein.bdf0 != 0u) {
         return false;
@@ -438,7 +456,9 @@ inline bool acquisition_output_consistent(const ScopeAcquisitionOutput &o) {
 
     if (o.pcam.ppcr) {
         if (!o.ppcr.advertised || !o.ppcr.observed || o.ppcr.local_port != 1u || o.ppcr.lp_msb != 0u ||
-            o.ppcr.p_type != 0u || o.ppcr.plane != 0u || o.ppcr.num_of_planes != 0u || o.ppcr.aggregated_port != 0u ||
+            o.ppcr.p_type != 0u ||
+            // One plane of an aggregated port is taken alone (see decode_ppcr).
+            (!alone && (o.ppcr.plane != 0u || o.ppcr.num_of_planes != 0u || o.ppcr.aggregated_port != 0u)) ||
             o.ppcr.asymmetry_enable_supported > 1u || o.ppcr.asymmetry_enable > 1u)
             return false;
         if (o.ppcr.asymmetry_enable_supported == 0u && o.ppcr.asymmetry_enable != 0u) return false;

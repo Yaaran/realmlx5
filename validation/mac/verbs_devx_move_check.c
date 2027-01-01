@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* A queue pair made through verbs and moved with the device's own commands
  * through mlx5dv_devx_qp_modify, as UCX does when it is told to make its
  * queue pairs without DevX objects (UCX_IB_MLX5_DEVX_OBJECTS empty). One

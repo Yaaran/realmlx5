@@ -85,6 +85,7 @@ static int f_command(void *channel, const void *in, size_t inlen, void *out, siz
         at[2] = (uint8_t)(khz >> 8);
         at[3] = (uint8_t)khz;
     }
+    if (fake.answer) fake.answer(in, inlen, out, outlen);
     return 0;
 }
 static int f_destroy(void *channel, uint32_t handle, uint32_t *status) {
@@ -276,8 +277,15 @@ static int f_icm_alloc(void *channel, uint32_t kind, uint32_t log_bytes, uint32_
         *status = RMX_REFUSED;
         return 0;
     }
+    if (kind == RMX_ICM_PATTERN && !fake.icm_pattern) { /* a device, or a driver, without pattern memory */
+        *status = RMX_REFUSED;
+        return 0;
+    }
+    static const uint64_t start[] = {0x183800000000ull, 0x0f8000000000ull, 0x2a4000000000ull};
     *handle = fake.next_handle++;
-    *address = (kind ? 0x0f8000000000ull : 0x183800000000ull) + ((uint64_t)fake.icm_pieces++ << log_bytes);
+    fake.icm_kind = kind;
+    fake.icm_log = log_bytes;
+    *address = start[kind] + ((uint64_t)fake.icm_pieces++ << log_bytes);
     return 0;
 }
 static int f_icm_key(void *channel, uint32_t memory, uint32_t domain, uint32_t *status, uint32_t *handle,

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Original read-only completion observation ABI, shared by our kernel and
 // userspace providers. Observation is only a hint: the kernel consumes CQEs.
 #pragma once

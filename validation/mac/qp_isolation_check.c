@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Whether one process can reach another process's queue pair by its number.
  *
  * Two processes on one port. The victim makes two reliable connected queue

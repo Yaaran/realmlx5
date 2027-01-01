@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Original mapping acceptance test. Creates reset-state QPs only; does not
  * ring any doorbell, post DMA work, change networking, or touch another app. */
 #include <infiniband/verbs.h>

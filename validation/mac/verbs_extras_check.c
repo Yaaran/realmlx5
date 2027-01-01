@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Checks the verbs a message library expects beyond plain transfers:
  * receives and sends that carry no buffer, ibv_query_qp, async events, and
  * moving a queue pair to the error state. One source, two roles:

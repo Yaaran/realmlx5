@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Enhanced connection establishment (ECE) for applications on macOS.
  *
  * Apple's library exports ibv_set_ece and ibv_query_ece, with rdma-core's

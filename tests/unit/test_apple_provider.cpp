@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <thread>
 #include <algorithm>
+#include <memory>
 #include <vector>
 #include <array>
 #include <map>
@@ -423,7 +424,8 @@ void emit(Session &s, uint32_t consumer, uint16_t counter, uint8_t opcode = 0, u
     entry[63] = uint8_t((opcode << 4) | ((consumer >> 5) & 1));
 }
 void device_identity() {
-    for (const uint16_t part : {uint16_t(0x1019), uint16_t(0x1017), uint16_t(0x1015)}) {
+    for (const uint16_t part :
+         {uint16_t(0x1019), uint16_t(0x1017), uint16_t(0x1015), uint16_t(0x101f), uint16_t(0x1021)}) {
         reset();
         sim.device_id = part;
         Hca hca;
@@ -436,7 +438,7 @@ void device_identity() {
         assert(hca.transport.vendor_id() == 0 && hca.transport.device_id() == 0);
     }
     reset();
-    sim.device_id = 0x101f;
+    sim.device_id = 0x1023; // ConnectX-8: not in the list
     Hca unsupported;
     assert(!unsupported.start());
     reset();
@@ -2200,7 +2202,14 @@ static void user_channel_provider() {
                 assert(provider.user_icm_alloc(token, 0, 13, piece, at) == P::user_refused && !piece &&
                        !at); // no capability
                 assert(provider.user_icm_alloc(fresh + 256, 0, 13, piece, at) == P::user_unknown);
-                assert(provider.user_icm_alloc(fresh, 2, 13, piece, at) == P::user_refused);
+                assert(provider.user_icm_alloc(fresh, 3, 13, piece, at) == P::user_refused); // no such kind
+                {
+                    // Pattern memory: none on a card that reports none, and
+                    // nothing is asked of firmware beyond what it has.
+                    const size_t sent = sim.user_commands.size();
+                    assert(provider.user_icm_alloc(fresh, 2, 13, piece, at) == P::user_refused && !piece && !at &&
+                           sim.user_commands.size() == sent && !hca.icm_ready(2));
+                }
                 assert(provider.user_icm_alloc(fresh, 0, 12, piece, at) == P::user_refused); // less than a block
                 assert(provider.user_icm_alloc(fresh, 0, 20, piece, at) == P::user_refused); // more than there is
                 assert(provider.user_icm_alloc(fresh, 0, 25, piece, at) ==
@@ -2223,10 +2232,77 @@ static void user_channel_provider() {
                 uint32_t patch = 0;
                 assert(provider.user_icm_alloc(fresh, 1, 16, patch, rewrite) == P::user_ok &&
                        rewrite == 0x0f8000000000ull);
+                // A card with steering format 1 (ConnectX-6 Dx on) has a
+                // third kind, for rewrite patterns: 16 blocks of it here,
+                // fewer than one word of the map. Handed out like the
+                // others, counted with them, and its key covers the piece.
+                uint32_t pattern = 0, pattern_two = 0;
+                uint64_t pattern_at = 0, pattern_next = 0;
+                {
+                    const uint64_t live = hca.icm_live();
+                    sim.icm_pattern_log = 17;
+                    assert(provider.user_icm_alloc(token, 2, 13, pattern, pattern_at) == P::user_refused &&
+                           !pattern); // no capability
+                    assert(provider.user_icm_alloc(fresh, 2, 12, pattern, pattern_at) ==
+                           P::user_refused); // less than a block
+                    assert(provider.user_icm_alloc(fresh, 2, 18, pattern, pattern_at) ==
+                           P::user_refused); // more than there is
+                    assert(provider.user_icm_alloc(fresh, 2, 15, pattern, pattern_at) == P::user_ok && pattern &&
+                           pattern_at == 0x2a4000000000ull && hca.icm_ready(2));
+                    assert(sim.user_last[7] == 0x08 && sim.user_last[27] == 15 &&
+                           cx5::read_be64(sim.user_last.data() + 32) == pattern_at);
+                    assert(provider.user_icm_alloc(fresh, 2, 13, pattern_two, pattern_next) == P::user_ok &&
+                           pattern_next == pattern_at + 4 * 8192);
+                    assert(hca.icm_live() == live + (1u << 15) + (1u << 13));
+                    assert(provider.user_icm_alloc(fresh, 2, 17, none, far) == P::user_full && !none); // some is taken
+                    assert(provider.user_destroy(fresh, pattern_two) == P::user_ok &&
+                           hca.icm_live() == live + (1u << 15));
+                    assert(provider.user_icm_alloc(fresh, 2, 13, pattern_two, pattern_next) == P::user_ok &&
+                           pattern_next == pattern_at + 4 * 8192); // the same place again
+                    // The other kinds are where they were.
+                    uint32_t more = 0;
+                    uint64_t more_at = 0;
+                    assert(provider.user_icm_alloc(fresh, 1, 13, more, more_at) == P::user_ok &&
+                           more_at == 0x0f8000000000ull + 8 * 8192);
+                    assert(provider.user_destroy(fresh, more) == P::user_ok);
+                }
                 // A process cannot place steering memory itself.
                 command(0xa00);
                 in[7] = 0x08;
                 assert(provider.user_command(fresh, in, 80, out, 16, none) == P::user_refused);
+                // What rewriting takes its values from on such a card (a
+                // header modify argument, general object 0x23, made as a
+                // range of 2^12 under one number): the channel's object,
+                // read and changed by its owner alone, destroyed by its
+                // type and number.
+                uint32_t argument = 0;
+                {
+                    command(0xa00);
+                    in[7] = 0x23;
+                    in[12] = 12; // log_obj_range
+                    assert(provider.user_command(fresh, in, 80, out, 16, argument) == P::user_ok && argument);
+                    const uint32_t number = cx5::read_be32(out + 8);
+                    bool recorded = false;
+                    for (const auto &object : sim.user_objects)
+                        recorded |= std::get<1>(object) == 0xa03 && std::get<2>(object) == number;
+                    assert(recorded);
+                    command(0xa02);
+                    in[7] = 0x23;
+                    cx5::write_be32(in + 8, number);
+                    assert(provider.user_command(token, in, 16, out, 32, none) == P::user_refused); // not its own
+                    command(0xa02);
+                    in[7] = 0x24; // another type under the same number
+                    cx5::write_be32(in + 8, number);
+                    assert(provider.user_command(fresh, in, 16, out, 32, none) == P::user_refused);
+                    uint32_t spare = 0;
+                    command(0xa00);
+                    in[7] = 0x23;
+                    assert(provider.user_command(fresh, in, 80, out, 16, spare) == P::user_ok && spare);
+                    const size_t sent = sim.user_commands.size();
+                    assert(provider.user_destroy(fresh, spare) == P::user_ok && sim.user_commands.size() == sent + 1 &&
+                           sim.user_commands.back().first == 0xa03 && sim.user_last[7] == 0x23 &&
+                           cx5::read_be32(sim.user_last.data() + 8) == cx5::read_be32(out + 8));
+                }
                 command(0x800);
                 assert(provider.user_command(fresh, in, 16, out, 16, domain) == P::user_ok && domain);
                 const unsigned keys = sim.mkey_creates;
@@ -2440,7 +2516,9 @@ static void user_channel_provider() {
                 uint32_t all = 0;
                 uint64_t at = 0;
                 assert(provider.user_icm_alloc(next, 0, 19, all, at) == P::user_ok && at == 0x183800000000ull);
-                assert(provider.user_close(next) == P::user_ok);
+                // The pattern memory too: both pieces went with their owner.
+                assert(provider.user_icm_alloc(next, 2, 17, all, at) == P::user_ok && at == 0x2a4000000000ull);
+                assert(provider.user_close(next) == P::user_ok && !hca.icm_live());
             }
             hca.user_steering_allowed = false;
         }
@@ -5244,12 +5322,13 @@ static void ethernet_lock_discipline() {
     // that expectation, and a padding NOP would make it differ from the
     // completion count.
     auto complete_tx = [&] {
-        auto *entry = queues.tx[0].cq.buffer.cpu + (queues.tx[0].consumer & 31) * 64;
-        const uint16_t counter = queues.tx[0].posted_start[queues.tx[0].posted_tail & 15];
+        auto &t = queues.tx[0];
+        auto *entry = t.cq.buffer.cpu + (t.consumer & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+        const uint16_t counter = t.posted_start[t.posted_tail & Hca::TxQueue::posted_mask];
         memset(entry, 0, 64);
         entry[0x3C] = uint8_t(counter >> 8);
         entry[0x3D] = uint8_t(counter);
-        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((queues.tx[0].consumer >> 5) & 1));
+        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((t.consumer >> Hca::TxQueue::cq_log) & 1));
     };
     // One tick with a free window posts the whole deferred burst, oldest
     // first: the pipeline depth is tx_slots, so three queued frames and three
@@ -5263,6 +5342,38 @@ static void ethernet_lock_discipline() {
     assert(provider.ethernet_tx_service(queues) && queues.tx[0].completed == 2);
     complete_tx();
     assert(provider.ethernet_tx_service(queues) && queues.tx[0].completed == 3);
+    // Many more sends than the completion queue has entries or the ring has
+    // blocks: each is posted and completed in turn, across every wrap of
+    // both, and nothing is left staged or outstanding.
+    {
+        const uint32_t rounds = 4 * Hca::TxQueue::sq_blocks + 7;
+        assert(rounds > 4 * (1u << Hca::TxQueue::cq_log));
+        for (uint32_t n = 0; n < rounds; ++n) {
+            frame(uint8_t(n));
+            assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
+            (void)provider.ethernet_tx_service(queues);
+            assert(queues.tx[0].sent == 4 + n);
+            complete_tx();
+            (void)provider.ethernet_tx_service(queues);
+            assert(queues.tx[0].completed == 4 + n);
+        }
+        assert(!queues.tx[0].ring.count() && queues.tx[0].posted_head == queues.tx[0].posted_tail);
+        // A full window: every slot posted before any completes, then all
+        // completed in order.
+        for (uint32_t n = 0; n < Hca::TxQueue::slots; ++n) {
+            frame(uint8_t(n));
+            assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
+            (void)provider.ethernet_tx_service(queues);
+        }
+        assert(queues.tx[0].posted_head - queues.tx[0].posted_tail == Hca::TxQueue::slots);
+        const uint32_t before = queues.tx[0].completed;
+        for (uint32_t n = 0; n < Hca::TxQueue::slots; ++n) {
+            complete_tx();
+            (void)provider.ethernet_tx_service(queues);
+        }
+        assert(queues.tx[0].completed == before + Hca::TxQueue::slots &&
+               queues.tx[0].posted_head == queues.tx[0].posted_tail);
+    }
 
     // Stop withdraws admission immediately: no transmit, RX or pump survives
     // it, and the queue pair can be recreated for a new generation.
@@ -5296,11 +5407,11 @@ static void ethernet_stop_and_faults() {
     wire[13] = 0x06;
     uint16_t bytes = 0;
     auto complete_tx = [&](uint8_t opcode) {
-        auto *entry = queues.tx[0].cq.buffer.cpu + (queues.tx[0].consumer & 31) * 64;
+        auto *entry = queues.tx[0].cq.buffer.cpu + (queues.tx[0].consumer & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
         memset(entry, 0, 64);
         entry[0x3C] = uint8_t(queues.tx[0].consumer >> 8);
         entry[0x3D] = uint8_t(queues.tx[0].consumer);
-        entry[0x3F] = uint8_t((opcode << 4) | ((queues.tx[0].consumer >> 5) & 1));
+        entry[0x3F] = uint8_t((opcode << 4) | ((queues.tx[0].consumer >> Hca::TxQueue::cq_log) & 1));
     };
     // Two frames: the free window posts both immediately. A completion fault
     // must stop posting without confirming either of their bytes.
@@ -5366,12 +5477,13 @@ static void ethernet_tx_pipeline_batching() {
     uint16_t bytes = 0;
     auto complete_tx = [&](uint32_t ahead) {
         const uint32_t at = queues.tx[0].consumer + ahead;
-        auto *entry = queues.tx[0].cq.buffer.cpu + (at & 31) * 64;
-        const uint16_t counter = queues.tx[0].posted_start[(queues.tx[0].posted_tail + ahead) & 15];
+        auto *entry = queues.tx[0].cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+        const uint16_t counter =
+            queues.tx[0].posted_start[(queues.tx[0].posted_tail + ahead) & Hca::TxQueue::posted_mask];
         memset(entry, 0, 64);
         entry[0x3C] = uint8_t(counter >> 8);
         entry[0x3D] = uint8_t(counter);
-        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> 5) & 1));
+        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
     };
     // Record the verbs lock, then hold it exactly as RDMA posting would while
     // twenty frames queue up: every opportunistic kick defers, so the whole
@@ -5385,40 +5497,409 @@ static void ethernet_tx_pipeline_batching() {
     assert(seen.size() == 2 && seen[0] && seen[1] && seen[0] != seen[1]);
     IOLock *verbs_lock = seen[1];
     IOLockLock(verbs_lock);
-    for (uint8_t tag = 0x10; tag < 0x24; ++tag) {
-        wire[59] = tag;
+    // A window and a half: the staging ring holds one window, so the
+    // second half is staged after the first pass.
+    constexpr uint32_t window = Hca::EthernetQueues::tx_slots, burst = window + window / 2;
+    for (uint32_t n = 0; n < window; ++n) {
+        wire[59] = uint8_t(0x10 + n);
         assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
     }
     IOLockUnlock(verbs_lock);
-    assert(queues.tx[0].sent == 0 && queues.tx[0].ring.count() == 20);
-    // One pass: bounded by tx_slots, not by the twenty-frame FIFO.
+    assert(queues.tx[0].sent == 0 && queues.tx[0].ring.count() == window);
+    // One pass: bounded by tx_slots.
     assert(provider.ethernet_tx_service(queues));
-    assert(queues.tx[0].sent == Hca::EthernetQueues::tx_slots &&
-           queues.tx[0].ring.count() == 20 - Hca::EthernetQueues::tx_slots);
+    assert(queues.tx[0].sent == window && !queues.tx[0].ring.count());
+    for (uint32_t n = window; n < burst; ++n) {
+        wire[59] = uint8_t(0x10 + n);
+        assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
+    }
+    assert(queues.tx[0].sent == window && queues.tx[0].ring.count() == burst - window);
     // A second pass with no completions posts nothing more.
     assert(!provider.ethernet_tx_service(queues) && queues.tx[0].sent == Hca::EthernetQueues::tx_slots);
-    // One batch of completions: the same pass retires eight and refills eight.
-    for (uint32_t i = 0; i < Hca::EthernetQueues::tx_slots; ++i)
+    // One batch of completions: the same pass retires the window and posts
+    // what was waiting.
+    for (uint32_t i = 0; i < window; ++i)
         complete_tx(i);
     assert(provider.ethernet_tx_service(queues));
-    assert(queues.tx[0].completed == Hca::EthernetQueues::tx_slots &&
-           queues.tx[0].sent == 2 * Hca::EthernetQueues::tx_slots &&
-           queues.tx[0].ring.count() == 20 - 2 * Hca::EthernetQueues::tx_slots);
-    // The refill pass must still stop at the window: 16 outstanding of a
-    // 20-frame burst, 4 queued, 8 in flight (window full).
-    assert(!provider.ethernet_tx_service(queues) && queues.tx[0].sent == 16);
-    for (uint32_t i = 0; i < Hca::EthernetQueues::tx_slots; ++i)
+    assert(queues.tx[0].completed == window && queues.tx[0].sent == burst && !queues.tx[0].ring.count());
+    for (uint32_t i = 0; i < burst - window; ++i)
         complete_tx(i);
-    assert(provider.ethernet_tx_service(queues)); // the FIFO tail drains
-    assert(queues.tx[0].sent == 20 && !queues.tx[0].ring.count() && queues.tx[0].completed == 16);
-    for (uint32_t i = 0; i < 4; ++i)
-        complete_tx(i);
-    assert(provider.ethernet_tx_service(queues) && queues.tx[0].completed == 20 && queues.tx[0].done_packets == 20 &&
-           queues.tx[0].done_bytes == 20 * 60);
+    assert(provider.ethernet_tx_service(queues) && queues.tx[0].completed == burst &&
+           queues.tx[0].done_packets == burst && queues.tx[0].done_bytes == burst * 60);
     assert(provider.ethernet_ip_stop(queues) && provider.ethernet_teardown(queues));
     assert(provider.dispose() && hca.stop() && !sim.buffers && sim.objects.empty());
     puts("PASS Ethernet pipeline batching: one pass posts at most tx_slots, a full window posts nothing and one "
          "completion batch refills the window");
+}
+
+// Per-queue send service. The sending thread posts its own frame with
+// neither provider lock, a queue that is owned is left to its owner, who is
+// told to look again, and stop still drains everything. The original model
+// is untouched when it is not asked for.
+__attribute__((noinline)) static void ethernet_tx_lanes() {
+    reset();
+    Hca hca;
+    hca.user_queues_requested = true; // the dedicated Ethernet doorbell page
+    AppleProvider provider;
+    assert(hca.start() && hca.configure_ethernet_mtu(9000) && provider.prepare(hca));
+    assert(hca.ethernet_uar_dedicated());
+    provider.ethernet_set_vectors(7, 0xff);
+    // On the heap: the queue set is megabytes, and this file already fills its stack.
+    auto queue_storage = std::make_unique<Hca::EthernetQueues>();
+    Hca::EthernetQueues &queues = *queue_storage;
+    assert(provider.ethernet_create(queues) && provider.ethernet_ip_start(queues, 9000));
+    assert(!provider.ethernet_tx_lanes() && !queues.tx_lanes);
+    uint8_t wire[60];
+    memset(wire, 0, sizeof wire);
+    memset(wire, 0xff, 6);
+    memcpy(wire + 6, hca.mac, 6);
+    wire[12] = 0x08;
+    wire[13] = 0x06;
+    uint16_t bytes = 0;
+    auto complete_tx = [&](uint32_t ahead) {
+        const uint32_t at = queues.tx[0].consumer + ahead;
+        auto *entry = queues.tx[0].cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+        const uint16_t counter =
+            queues.tx[0].posted_start[(queues.tx[0].posted_tail + ahead) & Hca::TxQueue::posted_mask];
+        memset(entry, 0, 64);
+        entry[0x3C] = uint8_t(counter >> 8);
+        entry[0x3D] = uint8_t(counter);
+        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
+    };
+    // The two locks of the original model, learned from one of its passes.
+    std::vector<IOLock *> seen;
+    test_lock_attempt = [&](IOLock *lock) {
+        seen.push_back(lock);
+    };
+    (void)provider.ethernet_tx_service(queues);
+    test_lock_attempt = nullptr;
+    assert(seen.size() == 2);
+    IOLock *data_lock = seen[0], *verbs_lock = seen[1];
+    // Arming in the original model writes the consumer record.
+    auto *record = queues.tx[0].cq.buffer.cpu + queues.tx[0].cq.dbr_offset;
+    cx5::write_be32(record, 0x00abcdef);
+    assert(provider.ethernet_arm(queues, true, true) && cx5::read_be32(record) == 0);
+    // Asking changes nothing until the engine starts again.
+    provider.ethernet_tx_lanes_request(true);
+    assert(provider.ethernet_tx_lanes_requested() && !provider.ethernet_tx_lanes());
+    assert(provider.ethernet_ip_stop(queues) && provider.ethernet_teardown(queues));
+    assert(provider.ethernet_create(queues) && provider.ethernet_ip_start(queues, 9000));
+    assert(hca.ethernet_uar_dedicated() && provider.ethernet_tx_lanes() && queues.tx_lanes);
+    // With lanes the record is the owner's: arming leaves it alone.
+    record = queues.tx[0].cq.buffer.cpu + queues.tx[0].cq.dbr_offset;
+    cx5::write_be32(record, 0x00abcdef);
+    assert(provider.ethernet_arm(queues, true, true) && cx5::read_be32(record) == 0x00abcdef);
+    cx5::write_be32(record, 0);
+    // Both locks held by someone else, as an RDMA post and an arm would:
+    // the sending thread still posts its frame, and tries neither.
+    IOLockLock(data_lock);
+    IOLockLock(verbs_lock);
+    unsigned attempts = 0;
+    test_lock_attempt = [&](IOLock *) {
+        ++attempts;
+    };
+    for (uint8_t tag = 0; tag < Hca::EthernetQueues::tx_slots; ++tag) {
+        wire[59] = tag;
+        assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0 && bytes == 60);
+        assert(queues.tx[0].sent == uint32_t(tag) + 1 && !queues.tx[0].ring.count());
+    }
+    // The window is full: the next frames stay staged, in order.
+    constexpr uint32_t W = Hca::EthernetQueues::tx_slots;
+    for (uint32_t tag = W; tag < W + 3; ++tag) {
+        wire[59] = uint8_t(tag);
+        assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
+    }
+    assert(queues.tx[0].sent == W && queues.tx[0].ring.count() == 3);
+    // A sender takes the completions that are there before it posts.
+    complete_tx(0);
+    complete_tx(1);
+    wire[59] = 11;
+    assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
+    assert(queues.tx[0].completed == 2 && queues.tx[0].sent == W + 2 && queues.tx[0].ring.count() == 2);
+    auto counters = provider.ethernet_counters();
+    assert(counters.direct_posts == W + 2 && counters.direct_completions == 2 && !counters.lane_busy &&
+           !counters.deferred_ethernet && !counters.deferred_verbs && counters.dma_blocked);
+    // The all-queue pass is the same thing for every queue.
+    for (uint32_t i = 0; i < W; ++i)
+        complete_tx(i);
+    assert(provider.ethernet_tx_service(queues) && queues.tx[0].completed == W + 2 && queues.tx[0].sent == W + 4 &&
+           !queues.tx[0].ring.count());
+    assert(provider.ethernet_counters().direct_posts == W + 2);
+    test_lock_attempt = nullptr;
+    assert(!attempts);
+    IOLockUnlock(verbs_lock);
+    IOLockUnlock(data_lock);
+    // An owned queue: the frame is staged and left, the owner is asked to
+    // look again, and nothing waits.
+    complete_tx(0);
+    complete_tx(1);
+    queues.tx[0].busy = 1;
+    wire[59] = 12;
+    assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
+    assert(queues.tx[0].kick == 1 && queues.tx[0].ring.count() == 1 && queues.tx[0].sent == W + 4 &&
+           queues.tx[0].completed == W + 2 && provider.ethernet_counters().lane_busy == 1);
+    AppleProvider::EthernetTxPass pass;
+    assert(!provider.ethernet_tx_lane_group(queues, 0, 1, pass) && !pass.posted && !pass.completed);
+    queues.tx[0].busy = 0;
+    // A group that does not hold queue 0 does not touch it.
+    assert(!provider.ethernet_tx_lane_group(queues, 1, 2, pass) && queues.tx[0].sent == W + 4);
+    assert(provider.ethernet_tx_lane_group(queues, 0, 2, pass) && pass.posted == 1 && pass.completed == 2 &&
+           !pass.deferred && queues.tx[0].sent == W + 5 && !queues.tx[0].kick && !queues.tx[0].busy);
+    // Confirmed totals are read without owning the queue.
+    uint32_t confirmed = 0, confirmed_bytes = 0;
+    assert(provider.ethernet_try_take_confirmed(queues, confirmed, confirmed_bytes) && confirmed == W + 4 &&
+           confirmed_bytes == (W + 4) * 60);
+    // An epoch that is not this engine's is refused before any queue is read.
+    const uint64_t stale = 0;
+    assert(!provider.ethernet_tx_lane_group(queues, 0, 1, pass, &stale));
+    // Stop: nothing is admitted afterwards and no pass runs.
+    assert(provider.ethernet_ip_stop(queues) && !provider.ethernet_tx_lanes());
+    assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == ENETDOWN);
+    assert(!provider.ethernet_tx_lane_group(queues, 0, 1, pass) && !provider.ethernet_tx_service(queues));
+    assert(provider.ethernet_teardown(queues));
+    // Asked off again: the next engine is the original model, both locks tried.
+    provider.ethernet_tx_lanes_request(false);
+    assert(provider.ethernet_create(queues) && provider.ethernet_ip_start(queues, 9000) && !queues.tx_lanes);
+    seen.clear();
+    test_lock_attempt = [&](IOLock *lock) {
+        seen.push_back(lock);
+    };
+    wire[59] = 13;
+    assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0 && queues.tx[0].sent == 1);
+    test_lock_attempt = nullptr;
+    assert(seen.size() == 2 && seen[0] == data_lock && seen[1] == verbs_lock);
+    assert(provider.ethernet_ip_stop(queues) && provider.ethernet_teardown(queues));
+    assert(provider.dispose() && hca.stop() && !sim.buffers && sim.objects.empty());
+    // Without the dedicated doorbell page a doorbell shares the verbs lock's
+    // page: lanes are asked for and not given.
+    {
+        reset();
+        Hca plain;
+        AppleProvider shared;
+        assert(plain.start() && plain.configure_ethernet_mtu(9000) && shared.prepare(plain));
+        if (!plain.ethernet_uar_dedicated()) {
+            shared.ethernet_tx_lanes_request(true);
+            assert(shared.ethernet_create(queues) && shared.ethernet_ip_start(queues, 9000));
+            assert(!shared.ethernet_tx_lanes() && !queues.tx_lanes);
+            assert(shared.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0 &&
+                   queues.tx[0].sent == 1 && !shared.ethernet_counters().direct_posts);
+            assert(shared.ethernet_ip_stop(queues) && shared.ethernet_teardown(queues));
+        }
+        assert(shared.dispose() && plain.stop() && !sim.buffers && sim.objects.empty());
+    }
+    puts("PASS Ethernet send lanes: a sender posts its own frame with neither provider lock, an owned queue is left "
+         "to its owner, groups keep to their queues, and stop closes it");
+}
+
+// Several senders and a servicing thread on one queue at once: every frame
+// is posted exactly once and completed, nothing is left staged, and a stop
+// in the middle of it returns with no one inside.
+__attribute__((noinline)) static void ethernet_tx_lanes_threads() {
+    reset();
+    Hca hca;
+    hca.user_queues_requested = true; // the dedicated Ethernet doorbell page
+    AppleProvider provider;
+    assert(hca.start() && hca.configure_ethernet_mtu(9000) && provider.prepare(hca));
+    assert(hca.ethernet_uar_dedicated());
+    provider.ethernet_set_vectors(7, 0xff);
+    // On the heap: the queue set is megabytes, and this file already fills its stack.
+    auto queue_storage = std::make_unique<Hca::EthernetQueues>();
+    Hca::EthernetQueues &queues = *queue_storage;
+    provider.ethernet_tx_lanes_request(true);
+    // Senders that find the queue theirs copy once, straight to the card;
+    // the others stage behind them. Both paths run against each other here.
+    provider.ethernet_tx_single_copy(true);
+    assert(provider.ethernet_create(queues) && provider.ethernet_ip_start(queues, 9000) &&
+           provider.ethernet_tx_lanes());
+    constexpr unsigned senders = 4, frames = 400;
+    std::atomic<unsigned> accepted{0}, finished{0};
+    std::atomic<bool> halt{false};
+    auto &t = queues.tx[0];
+    // The card: owns the queue for a moment, as any other servicer would,
+    // and completes everything that is posted.
+    auto card = [&] {
+        uint8_t expected = 0;
+        while (
+            !__atomic_compare_exchange_n(&t.busy, &expected, uint8_t(1), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            expected = 0;
+            std::this_thread::yield();
+        }
+        const uint32_t outstanding = t.posted_head - t.posted_tail;
+        for (uint32_t ahead = 0; ahead < outstanding; ++ahead) {
+            const uint32_t at = t.consumer + ahead;
+            auto *entry = t.cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+            const uint16_t counter = t.posted_start[(t.posted_tail + ahead) & Hca::TxQueue::posted_mask];
+            memset(entry, 0, 60);
+            entry[0x3C] = uint8_t(counter >> 8);
+            entry[0x3D] = uint8_t(counter);
+            entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
+        }
+        __atomic_store_n(&t.busy, uint8_t(0), __ATOMIC_SEQ_CST);
+    };
+    std::vector<std::thread> threads;
+    for (unsigned sender = 0; sender < senders; ++sender)
+        threads.emplace_back([&, sender] {
+            uint8_t wire[60];
+            memset(wire, 0, sizeof wire);
+            memset(wire, 0xff, 6);
+            wire[12] = 0x08;
+            wire[13] = 0x06;
+            wire[58] = uint8_t(sender);
+            uint16_t bytes = 0;
+            for (unsigned i = 0; i < frames && !halt; ++i) {
+                wire[59] = uint8_t(i);
+                for (;;) {
+                    const int status = provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes);
+                    if (status == 0) {
+                        ++accepted;
+                        break;
+                    }
+                    assert(status == ENOBUFS || status == ENETDOWN);
+                    if (status == ENETDOWN || halt) return;
+                    std::this_thread::yield();
+                }
+            }
+            ++finished;
+        });
+    while (finished < senders) {
+        card();
+        (void)provider.ethernet_tx_service(queues);
+    }
+    for (auto &thread : threads)
+        thread.join();
+    threads.clear();
+    for (unsigned pass = 0; pass < 64 && (t.ring.count() || t.posted_head != t.posted_tail); ++pass) {
+        card();
+        (void)provider.ethernet_tx_service(queues);
+    }
+    assert(accepted == senders * frames && t.sent == senders * frames && t.completed == senders * frames &&
+           t.done_packets == senders * frames && t.done_bytes == uint64_t(senders) * frames * 60 && !t.ring.count() &&
+           !t.fault && !t.errors && !t.busy);
+    const auto counters = provider.ethernet_counters();
+    assert(counters.enqueued == senders * frames && counters.direct_posts <= senders * frames);
+    assert(counters.single_copy_posts > 0 && counters.single_copy_posts <= senders * frames);
+    // Senders running while the engine is stopped: stop waits them out and
+    // every later attempt is refused.
+    finished = 0;
+    for (unsigned sender = 0; sender < senders; ++sender)
+        threads.emplace_back([&] {
+            uint8_t wire[60];
+            memset(wire, 0, sizeof wire);
+            memset(wire, 0xff, 6);
+            wire[12] = 0x08;
+            wire[13] = 0x06;
+            uint16_t bytes = 0;
+            while (provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) != ENETDOWN)
+                std::this_thread::yield();
+            ++finished;
+        });
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    assert(provider.ethernet_ip_stop(queues));
+    assert(!t.busy && !t.live);
+    for (auto &thread : threads)
+        thread.join();
+    assert(finished == senders && provider.ethernet_teardown(queues));
+    assert(provider.dispose() && hca.stop() && !sim.buffers && sim.objects.empty());
+    puts("PASS Ethernet send lanes under threads: four senders and a servicer post and complete every frame once, "
+         "and a stop among them leaves no one inside");
+}
+
+// Back-pressure by holding the sender: a full queue puts the sender to
+// sleep, room wakes it and the frame goes, the time limit refuses it as
+// before, and a stop does not leave it asleep.
+__attribute__((noinline)) static void ethernet_tx_wait_for_room() {
+    reset();
+    Hca hca;
+    hca.user_queues_requested = true; // the dedicated Ethernet doorbell page
+    AppleProvider provider;
+    assert(hca.start() && hca.configure_ethernet_mtu(9000) && provider.prepare(hca));
+    assert(hca.ethernet_uar_dedicated());
+    provider.ethernet_set_vectors(7, 0xff);
+    // On the heap: the queue set is megabytes, and this file already fills its stack.
+    auto queue_storage = std::make_unique<Hca::EthernetQueues>();
+    Hca::EthernetQueues &queues = *queue_storage;
+    provider.ethernet_tx_wait_set(1000000);
+    assert(provider.ethernet_tx_wait() == AppleProvider::ethernet_tx_wait_max);
+    provider.ethernet_tx_wait_set(0);
+    for (unsigned lanes = 0; lanes < 2; ++lanes) {
+        provider.ethernet_tx_lanes_request(lanes != 0);
+        assert(provider.ethernet_create(queues) && provider.ethernet_ip_start(queues, 9000));
+        assert(provider.ethernet_tx_lanes() == (lanes != 0));
+        auto &t = queues.tx[0];
+        uint8_t wire[60];
+        memset(wire, 0, sizeof wire);
+        memset(wire, 0xff, 6);
+        wire[12] = 0x08;
+        wire[13] = 0x06;
+        uint16_t bytes = 0;
+        const unsigned capacity = Hca::EthernetQueues::tx_slots + cx5::ethernet_tx_queue_slots;
+        for (unsigned i = 0; i < capacity; ++i)
+            assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0);
+        const auto before = provider.ethernet_counters();
+        // No wait asked for: refused at once, as always.
+        assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == ENOBUFS);
+        assert(provider.ethernet_counters().waits == before.waits);
+        // A short wait with no completion: the limit ends it and the frame
+        // is refused.
+        provider.ethernet_tx_wait_set(200);
+        assert(provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == ENOBUFS);
+        auto after = provider.ethernet_counters();
+        assert(after.waits == before.waits + 1 && after.wait_timeouts == before.wait_timeouts + 1 &&
+               after.full == before.full + 2);
+        // A sleeping sender is woken by the pass that makes room. The limit
+        // is the longest there is; a machine too busy to get there in time
+        // only repeats the round.
+        provider.ethernet_tx_wait_set(AppleProvider::ethernet_tx_wait_max);
+        bool woken = false;
+        for (unsigned round = 0; round < 200 && !woken; ++round) {
+            const auto start = provider.ethernet_counters();
+            std::atomic<int> status{-1};
+            std::thread sender([&] {
+                uint16_t length = 0;
+                status = provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, length);
+            });
+            while (provider.ethernet_counters().waits == start.waits)
+                std::this_thread::yield();
+            const uint32_t outstanding = t.posted_head - t.posted_tail;
+            for (uint32_t ahead = 0; ahead < outstanding; ++ahead) {
+                const uint32_t at = t.consumer + ahead;
+                auto *entry = t.cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+                const uint16_t counter = t.posted_start[(t.posted_tail + ahead) & Hca::TxQueue::posted_mask];
+                memset(entry, 0, 60);
+                entry[0x3C] = uint8_t(counter >> 8);
+                entry[0x3D] = uint8_t(counter);
+                entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
+            }
+            (void)provider.ethernet_tx_service(queues);
+            sender.join();
+            const auto end = provider.ethernet_counters();
+            woken = status == 0 && end.wait_timeouts == start.wait_timeouts && end.wait_wakes == start.wait_wakes + 1;
+            // Fill what the pass emptied, for the next round or the stop.
+            provider.ethernet_tx_wait_set(0);
+            while (provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, bytes) == 0) {}
+            provider.ethernet_tx_wait_set(AppleProvider::ethernet_tx_wait_max);
+        }
+        assert(woken);
+        // Stop with a sender asleep: it comes back refused, and stop returns.
+        {
+            const auto start = provider.ethernet_counters();
+            std::atomic<int> status{-1};
+            std::thread sender([&] {
+                uint16_t length = 0;
+                status = provider.ethernet_try_transmit(queues, {wire, WireRead::read, 60}, length);
+            });
+            while (provider.ethernet_counters().waits == start.waits)
+                std::this_thread::yield();
+            assert(provider.ethernet_ip_stop(queues));
+            sender.join();
+            assert(status == ENETDOWN || status == ENOBUFS);
+        }
+        provider.ethernet_tx_wait_set(0);
+        assert(provider.ethernet_teardown(queues));
+    }
+    assert(provider.dispose() && hca.stop() && !sim.buffers && sim.objects.empty());
+    puts("PASS Ethernet send wait: a full queue holds its sender, room wakes it, the limit refuses the frame and a "
+         "stop does not leave it asleep, in both service models");
 }
 
 // The provider bounds a segment by the configured interface, not by the
@@ -5492,6 +5973,205 @@ static void ethernet_tx_mtu_offload_limits() {
     puts("PASS provider MTU offload limits: MSS 1460 accepted at MTU 1500, MSS 1461 refused with no publish or leaked "
          "reservation, and a high MSS on a fitting frame stays a valid single-segment send");
 }
+// A large TCP send whose payload the card reads where the stack left it: one
+// work element with the headers inline and a data segment a piece, the
+// packet kept until the card completes the send and given back exactly once,
+// also when the queues go away with sends outstanding. A frame that cannot
+// say where its bytes lie, or lies in too many pieces, is copied as before.
+static unsigned gather_released, gather_kept, gather_pieces_asked;
+static unsigned gather_piece_count = 3;
+static uint8_t gather_cookies[64];
+struct GatherWire {
+    static size_t pieces(void *, uint64_t offset, uint32_t length, cx5::EthernetTxPiece *out, size_t capacity) {
+        ++gather_pieces_asked;
+        if (!gather_piece_count || gather_piece_count > capacity || offset != 54) return 0;
+        uint32_t left = length;
+        for (unsigned i = 0; i < gather_piece_count; ++i) {
+            const uint32_t run = i + 1 == gather_piece_count ? left : length / gather_piece_count;
+            out[i] = cx5::EthernetTxPiece{0x100000000ull + (uint64_t(i) << 24), run};
+            left -= run;
+        }
+        return gather_piece_count;
+    }
+    static void keep(void *) { ++gather_kept; }
+    static void release(void *cookie) {
+        assert(cookie >= gather_cookies && cookie < gather_cookies + sizeof gather_cookies);
+        auto *mark = static_cast<uint8_t *>(cookie);
+        assert(*mark == 1); // held, and released once
+        *mark = 0;
+        ++gather_released;
+    }
+};
+__attribute__((noinline)) static void tx_no_copy() {
+    reset();
+    gather_released = gather_kept = gather_pieces_asked = 0;
+    gather_piece_count = 3;
+    memset(gather_cookies, 0, sizeof gather_cookies);
+    Hca hca;
+    hca.user_queues_requested = true; // the dedicated Ethernet doorbell page
+    AppleProvider provider;
+    hca.ethernet_tx_held_release = GatherWire::release;
+    assert(hca.start() && hca.configure_ethernet_mtu(9000) && provider.prepare(hca));
+    Hca::EthernetQueues queues;
+    provider.ethernet_tx_lanes_request(true);
+    provider.ethernet_tx_single_copy(true);
+    assert(provider.ethernet_create(queues) && provider.ethernet_ip_start(queues, 1500) &&
+           provider.ethernet_tx_lanes());
+    assert(queues.tx_direct.live && queues.tx_direct_key);
+    const uint8_t broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    unsigned next_cookie = 0;
+    auto send = [&](uint32_t payload, bool placed) {
+        memset(lso_wire, 0x5a, sizeof lso_wire);
+        memset(lso_wire, 0, 54);
+        memcpy(lso_wire, broadcast, 6);
+        memcpy(lso_wire + 6, hca.mac, 6);
+        lso_wire[12] = 0x08;
+        lso_wire[14] = 0x45;
+        const uint16_t total = uint16_t(40 + payload);
+        lso_wire[16] = uint8_t(total >> 8);
+        lso_wire[17] = uint8_t(total);
+        lso_wire[23] = 6;
+        lso_wire[46] = 0x50;
+        lso_length = 54 + payload;
+        cx5::EthernetFrameSource src;
+        src.context = &lso_length;
+        src.read = LsoWire::read;
+        src.length = lso_length;
+        src.metadata.flags = cx5::ethernet_tx_lso | cx5::ethernet_tx_csum_l4;
+        src.metadata.family = 4;
+        src.metadata.protocol = 6;
+        src.metadata.mss = 1460;
+        if (placed) {
+            src.pieces = GatherWire::pieces;
+            src.keep = GatherWire::keep;
+            src.cookie = &gather_cookies[next_cookie % sizeof gather_cookies];
+        }
+        const unsigned kept = gather_kept;
+        uint16_t bytes = 0;
+        assert(provider.ethernet_try_transmit(queues, src, bytes) == 0 && bytes == lso_length);
+        if (gather_kept != kept) gather_cookies[next_cookie++ % sizeof gather_cookies] = 1;
+        return gather_kept != kept;
+    };
+    auto complete_tx = [&] {
+        auto &t = queues.tx[0];
+        auto *entry = t.cq.buffer.cpu + (t.consumer & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+        const uint16_t counter = t.posted_start[t.posted_tail & Hca::TxQueue::posted_mask];
+        memset(entry, 0, 64);
+        entry[0x3C] = uint8_t(counter >> 8);
+        entry[0x3D] = uint8_t(counter);
+        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((t.consumer >> Hca::TxQueue::cq_log) & 1));
+        (void)provider.ethernet_tx_service(queues);
+    };
+    auto &t = queues.tx[0];
+    // Off: the frame is copied though it could say where it lies.
+    assert(!send(8000, true) && !gather_pieces_asked && provider.ethernet_counters().single_copy_posts == 1);
+    complete_tx();
+    provider.ethernet_tx_no_copy(true);
+    // On: three pieces, one work element of 2 + 4 + 3 segments, the key
+    // that reads addresses as they are, and the packet held.
+    const uint32_t at = t.producer;
+    assert(send(8000, true) && t.gather_posted == 1 && provider.ethernet_counters().no_copy_posts == 1 &&
+           provider.ethernet_counters().no_copy_held == 1 && provider.ethernet_counters().single_copy_posts == 1);
+    {
+        const uint8_t *wqe = t.sq_page.cpu + uint64_t(at & (Hca::TxQueue::sq_blocks - 1)) * cx5::ethernet_wqe_bytes;
+        assert((cx5::read_be32(wqe) & 0xff) == 0x0e && (cx5::read_be32(wqe + 4) & 0x3f) == 9);
+        assert(t.producer - at == 3);
+        uint32_t sum = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            const uint8_t *data = wqe + (6 + i) * 16;
+            sum += cx5::read_be32(data);
+            assert(cx5::read_be32(data + 4) == queues.tx_direct_key);
+            assert(cx5::read_be32(data + 8) == 1 && cx5::read_be32(data + 12) == (i << 24));
+        }
+        assert(sum == 8000);
+    }
+    assert(!gather_released);
+    complete_tx();
+    assert(gather_released == 1 && provider.ethernet_counters().no_copy_held == 0 && t.posted_head == t.posted_tail);
+    // A frame that cannot say where it lies, one in more pieces than a work
+    // element carries, and one with nothing to ask: copied, never kept.
+    gather_piece_count = 0;
+    assert(!send(8000, true) && provider.ethernet_counters().no_copy_unplaced == 1);
+    gather_piece_count = cx5::ethernet_gather_pieces + 1;
+    assert(!send(8000, true) && provider.ethernet_counters().no_copy_unplaced == 2);
+    gather_piece_count = 3;
+    assert(!send(8000, false));
+    assert(provider.ethernet_counters().single_copy_posts == 4 && gather_released == 1);
+    complete_tx();
+    complete_tx();
+    complete_tx();
+    // Many of them, across every wrap of the ring and of the completion
+    // queue, with the most pieces a work element takes: each given back
+    // once, in order.
+    gather_piece_count = cx5::ethernet_gather_pieces;
+    for (uint32_t n = 0; n < 4 * Hca::TxQueue::sq_blocks + 5; ++n) {
+        assert(send(8000 + n % 7, true));
+        if (n % 3 == 2) {
+            complete_tx();
+            complete_tx();
+            complete_tx();
+        }
+    }
+    while (t.posted_head != t.posted_tail)
+        complete_tx();
+    assert(gather_released == gather_kept && provider.ethernet_counters().no_copy_held == 0 && !t.errors);
+    // The queue in another thread's hands: the send is staged, not as a
+    // copy but as the packet and where its payload lies, and whoever has
+    // the queue next posts it exactly as the sender would have.
+    {
+        gather_piece_count = 3;
+        const uint64_t referenced = provider.ethernet_counters().no_copy_referenced;
+        const uint64_t staged = provider.ethernet_counters().no_copy_staged;
+        const uint64_t copies = provider.ethernet_counters().single_copy_posts;
+        const uint32_t was = t.producer, gathered = t.gather_posted;
+        const unsigned released = gather_released;
+        __atomic_store_n(&t.busy, uint8_t(1), __ATOMIC_SEQ_CST);
+        assert(send(8000, true) && send(8001, true));
+        assert(t.producer == was && t.ring.count() == 2 && provider.ethernet_counters().no_copy_held == 2);
+        assert(provider.ethernet_counters().no_copy_referenced == referenced + 2 &&
+               provider.ethernet_counters().no_copy_staged == staged);
+        // One that cannot say where it lies is staged as a copy, behind them.
+        gather_piece_count = 0;
+        assert(!send(8000, true) && t.ring.count() == 3 && provider.ethernet_counters().no_copy_staged == staged + 1);
+        gather_piece_count = 3;
+        __atomic_store_n(&t.busy, uint8_t(0), __ATOMIC_SEQ_CST);
+        (void)provider.ethernet_tx_service(queues);
+        assert(!t.ring.count() && t.gather_posted == gathered + 2 && t.producer != was &&
+               provider.ethernet_counters().single_copy_posts == copies);
+        const uint8_t *wqe = t.sq_page.cpu + uint64_t(was & (Hca::TxQueue::sq_blocks - 1)) * cx5::ethernet_wqe_bytes;
+        assert((cx5::read_be32(wqe) & 0xff) == 0x0e && (cx5::read_be32(wqe + 4) & 0x3f) == 9);
+        assert(cx5::read_be32(wqe + 6 * 16 + 4) == queues.tx_direct_key);
+        assert(gather_released == released);
+        complete_tx();
+        complete_tx();
+        complete_tx();
+        assert(gather_released == released + 2 && provider.ethernet_counters().no_copy_held == 0 && !t.errors &&
+               t.posted_head == t.posted_tail);
+    }
+    // A full window of them outstanding when the interface stops, and two
+    // more staged behind it: the staged ones come back at the stop, the
+    // posted ones when the queues are destroyed, none before.
+    gather_piece_count = 2;
+    for (uint32_t n = 0; n < Hca::TxQueue::slots; ++n)
+        assert(send(8000, true));
+    assert(provider.ethernet_counters().no_copy_held == int64_t(Hca::TxQueue::slots));
+    assert(send(8000, true) && send(8000, true) && t.ring.count() == 2);
+    assert(provider.ethernet_counters().no_copy_held == int64_t(Hca::TxQueue::slots) + 2);
+    const unsigned stopping = gather_released;
+    assert(provider.ethernet_ip_stop(queues));
+    assert(gather_released == stopping + 2 &&
+           provider.ethernet_counters().no_copy_held == int64_t(Hca::TxQueue::slots));
+    const unsigned before = gather_released;
+    assert(provider.ethernet_teardown(queues));
+    assert(gather_released == before + Hca::TxQueue::slots && gather_released == gather_kept &&
+           provider.ethernet_counters().no_copy_held == 0);
+    for (uint8_t mark : gather_cookies)
+        assert(!mark);
+    assert(provider.dispose() && hca.stop() && !sim.buffers && sim.objects.empty());
+    puts("PASS provider send without the copy: pieces posted through the direct key, the packet held to its "
+         "completion and released once, across ring wraps and at teardown; unplaceable frames are copied");
+}
+
 // A producer that is inside its frame copy must never be able to write into a
 // slot the next generation reuses. Stop waits for the reservation instead.
 static std::mutex slow_mutex;
@@ -5827,12 +6507,12 @@ __attribute__((noinline)) static void ethernet_arm_tx_contention() {
     wire[12] = 0x08;
     wire[13] = 0x06;
     auto complete_tx = [&](uint32_t at) { // one hardware-style TX CQE
-        auto *entry = queues.tx[0].cq.buffer.cpu + (at & 31) * 64;
-        const uint16_t counter = queues.tx[0].posted_start[at & 15];
+        auto *entry = queues.tx[0].cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+        const uint16_t counter = queues.tx[0].posted_start[at & Hca::TxQueue::posted_mask];
         memset(entry, 0, 64);
         entry[0x3C] = uint8_t(counter >> 8);
         entry[0x3D] = uint8_t(counter);
-        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> 5) & 1));
+        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
     };
     constexpr unsigned tx_rounds = 400, frames_per_round = 4, passes = 2000;
     const unsigned db0 = sim.doorbells, db0x = sim.eth2_writes;
@@ -6386,12 +7066,12 @@ __attribute__((noinline)) static void ethernet_wake_drain_never_drops_under_tx_l
     wire[12] = 0x08;
     wire[13] = 0x06;
     auto complete_tx = [&](uint32_t at) { // one hardware-style TX CQE
-        auto *entry = queues.tx[0].cq.buffer.cpu + (at & 31) * 64;
-        const uint16_t counter = queues.tx[0].posted_start[at & 15];
+        auto *entry = queues.tx[0].cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+        const uint16_t counter = queues.tx[0].posted_start[at & Hca::TxQueue::posted_mask];
         memset(entry, 0, 64);
         entry[0x3C] = uint8_t(counter >> 8);
         entry[0x3D] = uint8_t(counter);
-        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> 5) & 1));
+        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
     };
     constexpr unsigned passes = 400;
     const unsigned db0 = sim.doorbells, db0x = sim.eth2_writes;
@@ -6556,12 +7236,12 @@ static uint16_t eth_high_sport(const uint8_t mac[6], unsigned &lane) {
     return 0;
 }
 static void eth_complete_tx_lane(Hca::EthernetQueues &q, unsigned lane, uint32_t at) {
-    auto *e = q.tx_at(lane).cq.buffer.cpu + (at & 31) * 64;
-    const uint16_t c = q.tx_at(lane).posted_start[at & 15];
+    auto *e = q.tx_at(lane).cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+    const uint16_t c = q.tx_at(lane).posted_start[at & Hca::TxQueue::posted_mask];
     memset(e, 0, 64);
     e[0x3C] = uint8_t(c >> 8);
     e[0x3D] = uint8_t(c);
-    e[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> 5) & 1));
+    e[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
 }
 // A pause-source consumer must never wait on the clock: bounded waiting
 // surfaces a missed release as a failed assertion, never as a hang.
@@ -7186,12 +7866,12 @@ static void ethernet_tss_provider_staging() {
     assert(sim.doorbells > page0 && sim.eth2_writes > page1);
     auto complete_tx = [&](Hca::TxQueue &t, uint32_t index) {
         const uint32_t at = t.consumer + index;
-        auto *entry = t.cq.buffer.cpu + (at & 31) * 64;
-        const uint16_t counter = t.posted_start[(t.posted_tail + index) & 15];
+        auto *entry = t.cq.buffer.cpu + (at & ((1u << Hca::TxQueue::cq_log) - 1)) * 64;
+        const uint16_t counter = t.posted_start[(t.posted_tail + index) & Hca::TxQueue::posted_mask];
         memset(entry, 0, 64);
         entry[0x3C] = uint8_t(counter >> 8);
         entry[0x3D] = uint8_t(counter);
-        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> 5) & 1));
+        entry[0x3F] = uint8_t((cx5::ethernet_cqe_req << 4) | ((at >> Hca::TxQueue::cq_log) & 1));
     };
     for (uint32_t i = 0; i < 5; ++i)
         complete_tx(queues.tx[0], i);
@@ -8295,7 +8975,73 @@ static void aggregate_provider() {
          "queue pair; "
          "both return to a port by itself; link events reach their listener");
 }
+// The counter the send path and the packet gate pin with: threads enter and
+// leave on their own counters, a closer sets its flag and waits for none.
+// No thread may be inside after the closer has seen none.
+__attribute__((noinline)) static void pin_shards_close() {
+    for (unsigned round = 0; round < 200; ++round) {
+        cx5::PinShards pins;
+        std::atomic<bool> open{true}, inside_after_close{false}, closed_seen_idle{false};
+        std::atomic<unsigned> entered{0};
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < 6; ++t)
+            threads.emplace_back([&] {
+                for (;;) {
+                    const unsigned shard = cx5::PinShards::here();
+                    pins.raise(shard);
+                    if (!open.load()) {
+                        pins.lower(shard);
+                        return;
+                    }
+                    ++entered;
+                    if (closed_seen_idle.load()) inside_after_close = true;
+                    // Leaves through another counter than it entered by, as
+                    // a thread that moved would.
+                    pins.lower(shard + 1);
+                    pins.raise(shard + 1);
+                    pins.lower(shard);
+                }
+            });
+        while (entered < 50)
+            std::this_thread::yield();
+        open = false;
+        while (!pins.idle())
+            std::this_thread::yield();
+        closed_seen_idle = true;
+        for (auto &thread : threads)
+            thread.join();
+        assert(!inside_after_close && pins.count() == 0);
+    }
+    puts("PASS pin counters: no thread is inside after a closer has seen none, whichever counter it left by");
+}
+
+// Flows are given send queues in turn and keep them: eight flows whose plain
+// hashes would meet on a few queues each get their own.
+__attribute__((noinline)) static void tx_flow_spread() {
+    auto provider = std::make_unique<AppleProvider>();
+    const uint32_t hashes[8] = {0x10010008u, 0x20020010u, 0x30030018u, 0x40040020u,
+                                0x50050028u, 0x60060030u, 0x70070038u, 0x80080040u};
+    unsigned plain = 0, given = 0;
+    for (uint32_t hash : hashes) {
+        plain |= 1u << (hash % 8);
+        given |= 1u << provider->ethernet_tx_flow_queue(hash, 8, 5);
+    }
+    assert(plain != 0xff && given == 0xff);
+    // The same flow again: the same queue, every time.
+    for (unsigned again = 0; again < 100; ++again)
+        for (unsigned i = 0; i < 8; ++i)
+            assert(provider->ethernet_tx_flow_queue(hashes[i], 8, 5) == i);
+    // Another flow in an occupied place of the table shares by its hash.
+    assert(provider->ethernet_tx_flow_queue(0x99990008u, 8, 5) == 0x99990008u % 8);
+    // A new engine, or fewer queues: given again, within the queues there are.
+    for (uint32_t hash : hashes)
+        assert(provider->ethernet_tx_flow_queue(hash, 4, 6) < 4);
+    puts("PASS send flows: queues are given in turn and kept; a flow meeting another in the table shares by hash");
+}
+
 int main() {
+    tx_flow_spread();
+    pin_shards_close();
     read_depths();
     device_identity();
     deep_queue_provider();
@@ -8348,7 +9094,11 @@ int main() {
     ethernet_lock_discipline();
     ethernet_stop_and_faults();
     ethernet_tx_pipeline_batching();
+    ethernet_tx_lanes();
+    ethernet_tx_lanes_threads();
+    ethernet_tx_wait_for_room();
     ethernet_tx_mtu_offload_limits();
+    tx_no_copy();
     ethernet_paused_producer();
     ethernet_paused_prefix_recreate();
     ethernet_faulted_lane_copy();

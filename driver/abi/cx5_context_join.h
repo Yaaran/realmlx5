@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* A verbs context joined to a command channel.
  *
  * A process that builds firmware commands itself (driver/abi/realmlx5_devx.h)

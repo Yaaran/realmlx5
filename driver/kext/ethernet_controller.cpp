@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The Ethernet controller and interface macOS's networking family sees
 // (RealMLX5EthernetController, RealMLX5EthernetInterface): attachment, the
 // work loop, interface parameters, and the calls macOS makes for MTU, media,
@@ -247,6 +248,7 @@ SInt32 RealMLX5EthernetInterface::performCommand(IONetworkController *controller
 bool RealMLX5EthernetController::init(OSDictionary *properties) {
     if (!IOEthernetController::init(properties)) return false;
     media_lock_ = IOLockAlloc();
+    hold_lock_ = IOSimpleLockAlloc();
     return media_lock_ != nullptr;
 }
 bool RealMLX5EthernetController::initWithOwner(RealMLX5CX5Native *owner, const uint8_t mac[6], uint16_t mtu) {
@@ -343,6 +345,11 @@ void RealMLX5EthernetController::stop(IOService *provider) {
 }
 void RealMLX5EthernetController::free() {
     shutdown();
+    releaseHeld(false);
+    if (hold_lock_) {
+        IOSimpleLockFree(hold_lock_);
+        hold_lock_ = nullptr;
+    }
     if (media_lock_) {
         IOLockFree(media_lock_);
         media_lock_ = nullptr;
@@ -359,6 +366,7 @@ bool RealMLX5EthernetController::shutdown() {
     if (__atomic_exchange_n(&shutdown_started_, true, __ATOMIC_ACQ_REL))
         return __atomic_load_n(&shutdown_done_, __ATOMIC_ACQUIRE);
     started_ = false;
+    releaseHeld(false);
     releasePinned();
     if (interface_) {
         detachInterface(interface_, true);
@@ -654,11 +662,71 @@ IOReturn RealMLX5EthernetController::disable(IONetworkInterface *) {
     unpinCallback();
     return kIOReturnSuccess;
 }
+bool RealMLX5EthernetController::holdPacket(mbuf_t packet, uint64_t intent) {
+    if (!hold_lock_ || !packets.fenced() || callbacksClosed() || (intent & 3) != 3 || adminState() != intent)
+        return false;
+    uint32_t count = 1;
+    mbuf_t tail = packet;
+    for (mbuf_t next = mbuf_nextpkt(tail); next; next = mbuf_nextpkt(tail)) {
+        tail = next;
+        ++count;
+    }
+    IOSimpleLockLock(hold_lock_);
+    const bool room = hold_count_ + count <= hold_limit;
+    if (room) {
+        if (hold_tail_)
+            mbuf_setnextpkt(hold_tail_, packet);
+        else
+            hold_head_ = packet;
+        hold_tail_ = tail;
+        hold_count_ += count;
+    }
+    IOSimpleLockUnlock(hold_lock_);
+    if (!room) return false;
+    __atomic_fetch_add(&output_held_, count, __ATOMIC_RELAXED);
+    // The gate opened, or closed for good, while this frame was being kept:
+    // whoever did that may already have emptied the list.
+    if (!packets.fenced()) releaseHeld(!packets.stopped());
+    return true;
+}
+
+// Sends, or frees, what was kept. With the gate open again; never from a
+// thread inside the gate.
+void RealMLX5EthernetController::releaseHeld(bool send) {
+    if (!hold_lock_) return;
+    IOSimpleLockLock(hold_lock_);
+    mbuf_t list = hold_head_;
+    const uint32_t count = hold_count_;
+    hold_head_ = hold_tail_ = nullptr;
+    hold_count_ = 0;
+    IOSimpleLockUnlock(hold_lock_);
+    if (!list) return;
+    if (send && pinCallback()) {
+        const uint64_t intent = adminState();
+        bool sent = false;
+        {
+            ManagedPacketGate::Pin service(&packets);
+            if (service && !callbacksClosed() && (intent & 3) == 3 && network_) {
+                (void)network_->outputManaged(list);
+                sent = true;
+            }
+        }
+        unpinCallback();
+        if (sent) {
+            __atomic_fetch_add(&output_held_sent_, count, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    __atomic_fetch_add(&output_gated_, count, __ATOMIC_RELAXED);
+    mbuf_freem_list(list);
+}
+
 UInt32 RealMLX5EthernetController::outputPacket(mbuf_t packet, void *) {
     if (!packet) return 0;
     const uint32_t generation = packets.generation();
     const uint64_t intent = adminState();
     if (!pinCallback()) {
+        __atomic_fetch_add(&output_closed_, 1, __ATOMIC_RELAXED);
         mbuf_freem_list(packet);
         return ENETDOWN;
     }
@@ -667,8 +735,12 @@ UInt32 RealMLX5EthernetController::outputPacket(mbuf_t packet, void *) {
         ManagedPacketGate::Pin service(&packets, generation);
         if (service && !callbacksClosed() && (intent & 3) == 3 && adminState() == intent && network_)
             result = UInt32(network_->outputManaged(packet));
-        else
+        else if (!service && holdPacket(packet, intent))
+            result = 0;
+        else {
+            __atomic_fetch_add(&output_gated_, 1, __ATOMIC_RELAXED);
             mbuf_freem_list(packet);
+        }
     }
     unpinCallback();
     return result;

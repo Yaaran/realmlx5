@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Original project implementation; hardware references are in PROVENANCE.md.
 #pragma once
 #include <stddef.h>
@@ -38,6 +39,9 @@ enum : uint16_t {
     ethernet_tx_csum_l3 = 1u << 0, // complete the IPv4 header checksum
     ethernet_tx_csum_l4 = 1u << 1, // complete the TCP or UDP checksum
     ethernet_tx_lso = 1u << 2,     // segment the payload into `mss` pieces
+    // Never from the stack: marks a staged slot that holds, in place of a
+    // frame, an EthernetTxReference to one whose payload stays where it is.
+    ethernet_tx_by_reference = 1u << 15,
 };
 
 // What the stack asked the hardware to complete for one frame. Every field is
@@ -87,11 +91,25 @@ bool ethernet_tx_metadata_prepare(const uint8_t *frame, uint16_t bytes, Ethernet
 // requested offset and returns the number copied. The interface keeps the
 // flattening policy free of BSD types so it can be exercised offline.
 // `metadata` travels with the frame through the FIFO; it is default zero.
+// A run of a frame's bytes where the stack left them: an address the card
+// can read and a length.
+struct EthernetTxPiece {
+    uint64_t dma = 0;
+    uint32_t bytes = 0;
+};
 struct EthernetFrameSource {
     void *context = nullptr;
     size_t (*read)(void *context, uint64_t offset, uint8_t *destination, size_t length) = nullptr;
     uint32_t length = 0;
     EthernetTxMetadata metadata{};
+    // For a send that does not copy the payload; all three or none.
+    // `pieces` says where part of the frame lies (0: it cannot). `keep`
+    // tells the owner of the frame that the sender now holds it: the owner
+    // must not release it, and the sender releases `cookie` once the card
+    // has sent the frame.
+    size_t (*pieces)(void *context, uint64_t offset, uint32_t length, EthernetTxPiece *out, size_t capacity) = nullptr;
+    void (*keep)(void *context) = nullptr;
+    void *cookie = nullptr;
 };
 // A frame the system's VLAN interface tagged is that much longer when sent.
 constexpr uint32_t ethernet_vlan_tag_bytes = 4;

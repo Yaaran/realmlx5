@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The card as the kernel drives it (KernelHca, declared in kernel_hca.hpp): the
 // firmware commands of start-up and shutdown, and the commands that make,
 // change and destroy every hardware object the driver uses. The offline tests
@@ -6,6 +7,7 @@
 #include "cx5_cq_observer.h"
 #include "cx5_ethernet_queue.hpp"
 #include "cx5_ethernet_frame.hpp"
+#include "realmlx5_sriov.h"
 #include <string.h>
 #ifdef CX5_NATIVE_TEST
 #include <new>
@@ -13,6 +15,7 @@
 #endif
 
 namespace cx5_native {
+void (*Hca::rx_storage_release)(uint8_t *) = nullptr;
 namespace {
 // TxQueue is large (about 1.28 MiB with its SQ, pool and rings) and contains
 // pointers. A plain new would
@@ -38,6 +41,11 @@ cx5::EthernetRxRing *ethernet_rx_ring_alloc() {
 }
 void ethernet_rx_ring_free(cx5::EthernetRxRing *ring) {
     if (!ring) return;
+    for (uint32_t slot = 0; slot < cx5::ethernet_rx_ready_slots; ++slot)
+        if (uint8_t *buffer = ring->storage(slot)) {
+            ring->set_storage(slot, nullptr);
+            if (Hca::rx_storage_release) Hca::rx_storage_release(buffer);
+        }
     ring->~EthernetRxRing();
 #ifdef CX5_NATIVE_TEST
     free(ring);
@@ -56,8 +64,9 @@ void ethernet_tx_free(Hca::TxQueue *queue) {
 }
 cx5::RxPollPolicy select_rx_poll_policy(const Hca::EthernetQueues &q, bool managed_opt_in, uint16_t mtu) {
     const cx5::RxPollPolicy fallback = cx5::rx_poll_default_policy(q.rx[0].geometry.slots());
-    if (!managed_opt_in || !cx5::rx_poll_small_mtu(mtu) || !q.rss || !q.tss || q.rx_count != 8 || q.tx_count != 8 ||
-        q.rx_workers != 8 || !q.lro || !q.lro_general || !q.lro_software || q.lro_experimental || !q.lro_flow.empty())
+    if (!managed_opt_in || !cx5::rx_poll_small_mtu(mtu) || !q.rss || !q.tss ||
+        !Hca::ethernet_profile_size(q.rx_count) || q.tx_count != q.rx_count || q.rx_workers != q.rx_count || !q.lro ||
+        !q.lro_general || !q.lro_software || q.lro_experimental || !q.lro_flow.empty())
         return fallback;
     for (unsigned i = 0; i < q.rx_count; ++i) {
         const auto &geometry = q.rx[i].geometry;
@@ -129,37 +138,62 @@ bool Hca::provide(Pool &p, uint16_t phase) {
     const int32_t count = int32_t(cx5::read_be32(output_ + 12));
     startup_page_count = count;
     startup_page_step = 2; // Validate the firmware's signed page request.
-    if (count < 0 || uint32_t(count) > max_pages || p.buffer.memory) {
+    if (count < 0 || uint32_t(count) > max_startup_pages || p.buffer.memory) {
         startup_error = kIOReturnBadArgument;
         return false;
     }
-    p.count = uint32_t(count);
+    // One pool holds 64 MiB. A card that wants more for a phase (none seen:
+    // the ConnectX-5 Ex asks for far less) gets the rest in further pools,
+    // kept in the list the pages asked for after start are kept in.
+    const uint32_t total = uint32_t(count);
+    p.count = total > max_pages ? max_pages : total;
     p.function = uint16_t(cx5::read_be32(output_ + 8));
     if (!p.count) {
         startup_page_step = 0;
         startup_page_phase = 0;
         return true;
     }
-    startup_page_step = 3; // Allocate and map the original page pool.
-    const IOReturn allocated = p.buffer.allocate(transport.mapper(), uint64_t(p.count) * 4096);
-    if (allocated) {
-        startup_error = allocated;
-        return false;
-    }
-    for (uint32_t offset = 0; offset < p.count;) {
-        uint32_t batch = p.count - offset;
-        if (batch > 256) batch = 256;
-        startup_page_step = 4; // MANAGE_PAGES give command.
-        header(0x108, 1);
-        cx5::write_be32(input_ + 8, p.function);
-        cx5::write_be32(input_ + 12, batch);
-        for (uint32_t j = 0; j < batch; ++j)
-            cx5::write_be64(input_ + 16 + j * 8, p.buffer.dma + uint64_t(offset + j) * 4096);
-        if (!call(16 + batch * 8)) return false;
-        for (uint32_t j = 0; j < batch; ++j)
-            p.mark_given(offset + j);
-        p.owned += batch;
-        offset += batch;
+    auto give = [&](Pool &pool) {
+        startup_page_step = 3; // Allocate and map the page pool.
+        const IOReturn allocated = pool.buffer.allocate(transport.mapper(), uint64_t(pool.count) * 4096);
+        if (allocated) {
+            startup_error = allocated;
+            return false;
+        }
+        for (uint32_t offset = 0; offset < pool.count;) {
+            uint32_t batch = pool.count - offset;
+            if (batch > 256) batch = 256;
+            startup_page_step = 4; // MANAGE_PAGES give command.
+            header(0x108, 1);
+            cx5::write_be32(input_ + 8, pool.function);
+            cx5::write_be32(input_ + 12, batch);
+            for (uint32_t j = 0; j < batch; ++j)
+                cx5::write_be64(input_ + 16 + j * 8, pool.buffer.dma + uint64_t(offset + j) * 4096);
+            if (!call(16 + batch * 8)) return false;
+            for (uint32_t j = 0; j < batch; ++j)
+                pool.mark_given(offset + j);
+            pool.owned += batch;
+            offset += batch;
+        }
+        return true;
+    };
+    if (!give(p)) return false;
+    for (uint32_t left = total - p.count; left;) {
+        auto *node = new RuntimePool{};
+        if (!node) {
+            startup_error = kIOReturnNoMemory;
+            return false;
+        }
+        node->pool.count = left > max_pages ? max_pages : left;
+        node->pool.function = p.function;
+        // Linked before the give: stop() reclaims whatever firmware took.
+        node->next = runtime_pools_;
+        runtime_pools_ = node;
+        const bool given = give(node->pool);
+        publish_dma();
+        if (!given) return false;
+        runtime_pages += node->pool.count;
+        left -= node->pool.count;
     }
     startup_page_step = 0;
     startup_page_phase = 0;
@@ -273,10 +307,13 @@ void Hca::service_events() {
         // Page request: the function at +34, a signed page count at +36.
         const uint16_t function = uint16_t((uint16_t(entry[34]) << 8) | entry[35]);
         const int32_t pages = int32_t(cx5::read_be32(entry + 36));
-        page_events[page_event_total++ % page_event_count] = pages;
+        const uint32_t slot = page_event_total++ % page_event_count;
+        page_events[slot] = pages;
+        page_event_functions[slot] = function;
+        page_event_given[slot] = false;
         if (pages > 0) {
             ++page_requests;
-            give_pages(function, uint32_t(pages));
+            page_event_given[slot] = give_pages(function, uint32_t(pages));
         } else if (pages < 0) {
             ++page_return_requests;
             const uint32_t count = uint32_t(-int64_t(pages));
@@ -287,6 +324,12 @@ void Hca::service_events() {
             // such event for each, unread until the run ended: 64 of them
             // for the table of a 32 GiB key, in a queue of 32, and the
             // command that was waiting was never answered.
+            // One request is held at a time, so one already held for
+            // another function is answered before this takes its place.
+            // Seen with three virtual functions removed together: only
+            // the last one's pages came back, and the card then refused
+            // to enable the first again (syndrome 0x5add95).
+            if (return_pending_ && return_function_ != function) return_pages();
             return_function_ = function;
             return_pending_ = count > 256 ? 256 : count;
         }
@@ -412,8 +455,19 @@ bool Hca::start() {
     scatter = cx5::get_bits(output_ + 16, 4096, 0x215, 1) != 0;
     scatter_dc_req = cx5::get_bits(output_ + 16, 4096, 0x20c, 1) != 0;
     const bool paging_offered = cx5::get_bits(output_ + 16, 4096, 0x227, 1) != 0; // pg
+    // sq_ts_format and rq_ts_format: zero on a card with a free-running
+    // completion clock alone (the ConnectX-5). A later card can have, or be
+    // set to have only, a real-time one; its queues are then made with the
+    // "default" format, as Linux makes them (mlx5_get_rq_default_ts).
+    sq_ts_format_ = cx5::get_bits(output_ + 16, 4096, 0x440, 2) ? 1 : 0;
+    rq_ts_format_ = cx5::get_bits(output_ + 16, 4096, 0x442, 2) ? 1 : 0;
     configure_atomics(cx5::get_bits(output_ + 16, 4096, 0x21e, 1) != 0);
     configure_paging(paging_offered);
+    // The same for queue pairs, from the RoCE capabilities (qp_ts_format).
+    // Asked only of a card that has the choice; a refusal leaves zero.
+    qp_ts_format_ = 0;
+    if ((sq_ts_format_ || rq_ts_format_) && simple(0x100, uint16_t((4 << 1) | 1), 4112))
+        qp_ts_format_ = cx5::get_bits(output_ + 16, 4096, 0x1e, 2) ? 1 : 0;
     if (!provide(initial_, 2) || !simple(0x102)) return false;
     // UARs are 4 KiB but Apple VM pages are 16 KiB. Hold the first-page IDs
     // until a disjoint UAR is allocated, so WC never aliases control MMIO.
@@ -705,6 +759,7 @@ bool Hca::umr_start() {
     if (umr_queue_.allocate(transport.mapper(), 8192)) return false;
     header(0x500);
     auto *q = input_ + 24;
+    if (qp_ts_format_) cx5::set_bits(q, 232, 0x58, 2, qp_ts_format_);
     cx5::set_bits(q, 232, 0x8, 8, 0xc);
     cx5::set_bits(q, 232, 0x13, 2, 3);
     cx5::set_bits(q, 232, 0x28, 24, umr_pd_.id);
@@ -1006,6 +1061,7 @@ bool Hca::dealloc_uar(HardwareObject &uar) {
 }
 bool Hca::stop() {
     if (!umr_stop()) return false;
+    ethernet_pools_trim();
     uint32_t owned = uint32_t(uar_.live) + uint32_t(eq_.live) + uint32_t(eth_uar_.live) + uint32_t(eth_uar2_.live) +
                      uint32_t(comp_eq_.live) + uint32_t(user_eq_.live);
     for (const auto &held : skipped_uars_)
@@ -1048,6 +1104,14 @@ bool Hca::stop() {
 bool Hca::configure_roce() {
     if (!simple(0x754, 0, 272)) return false;
     memcpy(permanent_mac, output_ + 262, 6);
+    const bool virtual_function = cx5::pci_device_virtual(transport.device_id());
+    if (virtual_function && !managed_scope::valid_mac(permanent_mac)) {
+        // The host gave this virtual function no address. One made from
+        // the system's identity and the function's place, the same at
+        // every start.
+        uint8_t seed[80]{};
+        cx5::derived_mac(seed, transport.system_seed(seed, sizeof(seed)), permanent_mac);
+    }
     if (!set_address(permanent_mac)) return false;
     header(0x755);
     cx5::write_be32(input_ + 12, 2);
@@ -1059,7 +1123,14 @@ bool Hca::configure_roce() {
     input_[17] = 1;
     input_[18] = 1;
     input_[20] = 0x80;
-    if (!call(32, 32) || !configure_ethernet_mtu(1500)) return false;
+    // The port's administrative state is the physical function's to set.
+    // A virtual function asks as Linux does, and as Linux does goes on
+    // whatever the card answers.
+    if (!call(32, 32) && !virtual_function) return false;
+    if (!configure_ethernet_mtu(1500)) return false;
+    // A virtual function's address reaches the host's switch through its
+    // vport's list of addresses; a physical function needs no telling.
+    if (virtual_function) (void)vport_address_list(mac);
     // What the port's own queues send is not to come back to them (see
     // ethernet_tir_no_own_frames): MODIFY_NIC_VPORT_CONTEXT, field_select
     // disable_mc_local_lb and disable_uc_local_lb, both set. A card that
@@ -1117,11 +1188,20 @@ bool Hca::read_mtu(MtuReadback &state) {
     state.admin = raw.admin;
     state.oper = raw.oper;
     state.vport = raw.vport;
+    // A virtual function has no say over the port's own frame size, which
+    // stays its host's: what it sets, and what a change is judged by, is
+    // its port in the card's switch.
+    // And the most it may have is what the port runs at, as at its start.
+    if (cx5::pci_device_virtual(transport.device_id())) {
+        state.admin = raw.vport;
+        state.maximum = raw.oper;
+    }
     return true;
 }
 bool Hca::write_mtu_admin(uint16_t frame_bytes) {
     if (!transport.ready() || !transport.initialized || transport.quarantined) return false;
-    return write_port_mtu(frame_bytes);
+    // Refused or ignored on a virtual function; see read_mtu.
+    return write_port_mtu(frame_bytes) || cx5::pci_device_virtual(transport.device_id());
 }
 bool Hca::write_mtu_vport(uint16_t frame_bytes) {
     if (!transport.ready() || !transport.initialized || transport.quarantined) return false;
@@ -1150,6 +1230,10 @@ bool Hca::acquire_scope_observation(const managed_scope::ScopeAcquisitionInput &
     auto *report = input.report;
     if (report) *report = {};
     if (!acquisition_context_valid(input)) return false;
+    // One function held with no sibling of this driver's: what is compared
+    // with a second function, or with the registry's numbering of the card,
+    // is not required (managed_scope_single.hpp says what and why).
+    const bool alone = single_function(input.board);
     auto transport_ready = [&]() -> bool {
         return (!input.admitted || (input.guard && input.admitted(input.guard))) && transport.ready() &&
                transport.initialized && !transport.quarantined && !transport.detached();
@@ -1158,6 +1242,42 @@ bool Hca::acquire_scope_observation(const managed_scope::ScopeAcquisitionInput &
     if (transport.vendor_id() != input.location.vendor_id || transport.device_id() != input.location.device_id)
         return false;
     if (!valid_mac(permanent_mac)) return false;
+    if (cx5::pci_device_virtual(transport.device_id())) {
+        // A virtual function: its own port's context in the card's switch
+        // is read, for the frame size a change is checked against, and
+        // nothing else. The registers a physical function is examined by
+        // are its host's (the function's own masks of them read empty).
+        header(0x0754u, 0u);
+        const bool asked = call(16u, 272u);
+        diagnostic = {0x0754u, 0u, uint8_t(transport.last.firmware_status), ScopeError::none, transport.last.syndrome};
+        if (!asked || !transport_ready()) {
+            diagnostic.error = ScopeError::command_failed;
+            return false;
+        }
+        ScopeAcquisitionOutput staged{};
+        staged.complete = true;
+        staged.current = true;
+        staged.owner = input.owner;
+        staged.epoch = input.epoch;
+        staged.round = input.round;
+        staged.location = input.location;
+        staged.sharing = input.sharing;
+        staged.board = input.board;
+        staged.observation.complete = true;
+        staged.observation.epoch = input.epoch;
+        staged.observation.board = input.board;
+        staged.observation.location = input.location;
+        staged.observation.pci = input.sharing;
+        staged.observation.vport.mtu = uint16_t(cx5::get_bits(output_ + 16, 256, 0x130, 16));
+        memcpy(staged.observation.vport.permanent_mac, permanent_mac, 6);
+        if (report) {
+            report->vport_mtu = staged.observation.vport.mtu;
+            report->finished = true;
+        }
+        output = staged;
+        diagnostic = {};
+        return true;
+    }
     // Build the raw decoder input from the actual command result metadata.
     // transport.execute already enforces its exact reply length through
     // transport_error; opcode, completion, delivery, firmware status and the
@@ -1188,7 +1308,7 @@ bool Hca::acquire_scope_observation(const managed_scope::ScopeAcquisitionInput &
     header(0x0100u, 1u);
     bool called = call(16u, 4112u);
     const RawCommandResult caps_raw = result_for(0x0100u, 1u, 16u, 4112u, 0u);
-    const ScopeResult<CapsEvidence> caps = decode_caps(caps_raw);
+    const ScopeResult<CapsEvidence> caps = decode_caps(caps_raw, alone);
     diagnostic.error = caps.error;
     if (!called || !transport_ready() || !caps.ok) return false;
     uint32_t mcam_bit = 0u, pcam_bit = 0u;
@@ -1313,7 +1433,7 @@ bool Hca::acquire_scope_observation(const managed_scope::ScopeAcquisitionInput &
         auto error = ScopeError::none;
         if (!decode_mpir(raw, mcam.lp_msb_supported, mcam.host_id_supported, mpir, report))
             error = ScopeError::mpir_invalid;
-        else if (!mpir_matches(mpir, input.location))
+        else if (!alone && !mpir_matches(mpir, input.location))
             error = ScopeError::bdf_mismatch;
         else if (mmhi.observed && mcam.host_id_supported && mpir.host_index != mmhi.host_number)
             error = ScopeError::host_unverified;
@@ -1330,9 +1450,9 @@ bool Hca::acquire_scope_observation(const managed_scope::ScopeAcquisitionInput &
         const uint16_t expected_bdf0 =
             uint16_t((uint16_t(input.location.bus) << 8) | (uint16_t(input.location.device) << 3));
         auto error = ScopeError::none;
-        if (!decode_mpein(raw, mpein, report))
+        if (!decode_mpein(raw, mpein, report, alone))
             error = ScopeError::mpein_invalid;
-        else if (mpein.bdf0 != expected_bdf0)
+        else if (!alone && mpein.bdf0 != expected_bdf0)
             error = ScopeError::bdf_mismatch;
         if (!checked(ScopeReport::mpein, error)) return false;
     }
@@ -1345,7 +1465,8 @@ bool Hca::acquire_scope_observation(const managed_scope::ScopeAcquisitionInput &
         input_[17] = 1u;
         called = call(32u, 32u);
         const RawCommandResult raw = result_for(0x0805u, 1u, 32u, 32u, 0x504cu);
-        if (!checked(ScopeReport::ppcr, decode_ppcr(raw, ppcr, report) ? ScopeError::none : ScopeError::ppcr_invalid))
+        if (!checked(ScopeReport::ppcr,
+                     decode_ppcr(raw, ppcr, report, alone) ? ScopeError::none : ScopeError::ppcr_invalid))
             return false;
     }
     if (report) report->finished = true;
@@ -1401,11 +1522,16 @@ bool Hca::configure_ethernet_mtu(uint16_t bytes) {
     if (!query_mtu(before)) return false;
     const uint16_t frame = uint16_t(bytes + 22);
     if (frame > before.maximum) return false;
-    if (write_port_mtu(frame) && write_vport_mtu(frame) && query_mtu(after) && after.admin == frame &&
-        after.oper >= frame && after.vport == frame) {
+    // The port's own size is the physical function's to set. A virtual
+    // function asks as Linux does, and what it is held to is its vport's
+    // size and that the port, as its host has it, carries the frame; the
+    // largest it can then use is what the port carries now.
+    const bool virtual_function = cx5::pci_device_virtual(transport.device_id());
+    if ((write_port_mtu(frame) || virtual_function) && write_vport_mtu(frame) && query_mtu(after) &&
+        (virtual_function || after.admin == frame) && after.oper >= frame && after.vport == frame) {
         ethernet_mtu = bytes;
-        max_ethernet_mtu = uint16_t(after.maximum - 22);
-        frame_admin_mtu = after.admin;
+        max_ethernet_mtu = uint16_t((virtual_function ? after.oper : after.maximum) - 22);
+        frame_admin_mtu = virtual_function ? after.vport : after.admin;
         frame_oper_mtu = after.oper;
         vport_frame_mtu = after.vport;
         return true;
@@ -1704,15 +1830,21 @@ bool Hca::port_active(bool &active) {
     header(0x805, 1);
     cx5::write_be32(input_ + 8, 0x5006);
     input_[17] = 1;
-    if (!call(32, 32)) return false;
-    active = output_[19] == 1;
+    // A virtual function's link is its vport's state, which its host
+    // sets ("follow the wire" reads as an administrative state of 2, not
+    // 1); the port's own register is the physical function's, and whatever
+    // it answers a virtual function is not what decides.
+    const bool virtual_function = cx5::pci_device_virtual(transport.device_id());
+    const bool port_read = call(32, 32);
+    if (!port_read && !virtual_function) return false;
+    active = virtual_function || output_[19] == 1;
     if (!simple(0x750)) {
         active = false;
         return false;
     }
     // QUERY_VPORT_STATE packs admin_state and state into separate nibbles.
     // The known-good hardware readback is 0x11, not a scalar state of 2.
-    active = active && (output_[15] & 0xf) == 1 && (output_[15] >> 4) == 1;
+    active = active && (output_[15] & 0xf) == 1 && (virtual_function || (output_[15] >> 4) == 1);
     return true;
 }
 bool Hca::port_active(bool &active, bool &physical, bool &valid) {
@@ -1723,13 +1855,17 @@ bool Hca::port_active(bool &active, bool &physical, bool &valid) {
     header(0x805, 1);
     cx5::write_be32(input_ + 8, 0x5006);
     input_[17] = 1;
-    if (!call(32, 32)) return false;
-    physical = output_[19] == 1;
+    const bool virtual_function = cx5::pci_device_virtual(transport.device_id());
+    const bool port_read = call(32, 32);
+    if (!port_read && !virtual_function) return false;
+    physical = port_read && output_[19] == 1;
     if (!simple(0x750)) {
         physical = false;
         return false;
     }
-    active = physical && (output_[15] & 0xf) == 1 && (output_[15] >> 4) == 1;
+    // As in the other reading: a virtual function's link is its vport's.
+    if (virtual_function) physical = (output_[15] & 0xf) == 1;
+    active = physical && (output_[15] & 0xf) == 1 && (virtual_function || (output_[15] >> 4) == 1);
     valid = true;
     return true;
 }
@@ -1852,6 +1988,28 @@ bool Hca::read_port_counters(uint64_t counters[port_counter_count]) {
     for (unsigned i = 0; i < port_counter_count; ++i)
         counters[i] = 0;
     if (!transport.ready() || !transport.initialized) return false;
+    if (cx5::pci_device_virtual(transport.device_id())) {
+        // The port's own counters are the whole port's and not a virtual
+        // function's to read. Its own port in the card's switch is, as
+        // Linux reads it: QUERY_VPORT_COUNTER for itself. Put where the
+        // port's frames and bytes are, with the frame check the port
+        // counts and the switch does not.
+        realmlx5_sriov_vport_counters own{};
+        if (realmlx5_sriov_query_vport_counter(input_, sizeof(input_), 0) != 32 ||
+            !call(32, REALMLX5_VPORT_COUNTER_REPLY_BYTES) || !transport.ready() || !transport.initialized ||
+            !realmlx5_sriov_vport_counters_decode(output_, REALMLX5_VPORT_COUNTER_REPLY_BYTES, &own))
+            return false;
+        counters[0] = own.tx_packets;
+        counters[1] = own.rx_packets;
+        counters[4] = own.tx_bytes + 4 * own.tx_packets;
+        counters[5] = own.rx_bytes + 4 * own.rx_packets;
+        vport_rdma[0] = own.rdma_rx_packets;
+        vport_rdma[1] = own.rdma_rx_bytes;
+        vport_rdma[2] = own.rdma_tx_packets;
+        vport_rdma[3] = own.rdma_tx_bytes;
+        vport_counters_read = true;
+        return true;
+    }
     // ACCESS_REG read of PPCNT: 16-byte header and the 256-byte register.
     // Local port one, group 0, no clear.
     header(0x805, 1);
@@ -2344,11 +2502,15 @@ bool Hca::icm_query(uint64_t start[icm_kinds], uint32_t blocks[icm_kinds]) {
     if (!transport.ready() || !transport.initialized || transport.quarantined) return false;
     if (!simple(0x100, uint16_t((0xf << 1) | 1), 4112)) return false;
     const uint8_t *cap = output_ + 16;
-    const unsigned log_block = cap[34] & 0x3f, log_bytes[icm_kinds] = {cap[35], cap[33]};
+    // steering_sw_icm_start_address, header_modify_sw_icm_start_address and
+    // header_modify_pattern_sw_icm_start_address, with the size of each;
+    // one unit (log_sw_icm_alloc_granularity) for all three.
+    const unsigned log_block = cap[34] & 0x3f, log_bytes[icm_kinds] = {cap[35], cap[33], cap[39]};
     if (log_block < 12 || log_block > 24) return false;
     icm_log_block_ = uint8_t(log_block);
     start[0] = cx5::read_be64(cap + 24);
     start[1] = cx5::read_be64(cap + 40);
+    start[2] = cx5::read_be64(cap + 56);
     for (unsigned i = 0; i < icm_kinds; ++i) {
         // No more than the map can hold: 2^24 blocks a kind.
         if (!start[i] || log_bytes[i] < log_block || log_bytes[i] > 63) {
@@ -2361,7 +2523,7 @@ bool Hca::icm_query(uint64_t start[icm_kinds], uint32_t blocks[icm_kinds]) {
     return true;
 }
 bool Hca::icm_attach(unsigned kind, uint64_t start, uint32_t blocks, uint64_t *bits) {
-    if (kind >= icm_kinds || !start || !blocks || (blocks & 63) || !bits || icm_[kind].bits) return false;
+    if (kind >= icm_kinds || !start || !blocks || (blocks & (blocks - 1)) || !bits || icm_[kind].bits) return false;
     icm_[kind].start = start;
     icm_[kind].blocks = blocks;
     icm_[kind].bits = bits;
@@ -2371,8 +2533,9 @@ uint64_t Hca::icm_live() const {
     return icm_live_bytes_;
 }
 void Hca::icm_release(uint32_t where) {
-    const unsigned kind = where >> 31, log_count = (where >> 24) & 0x1f;
+    const unsigned kind = where >> 30, log_count = (where >> 24) & 0x1f;
     const uint32_t first = where & 0xffffff;
+    if (kind >= icm_kinds) return;
     IcmSpace &space = icm_[kind];
     if (!space.bits || uint64_t(first) + (1ull << log_count) > space.blocks) return;
     for (uint32_t i = first; i < first + (1u << log_count); ++i)
@@ -2438,7 +2601,7 @@ Hca::UserResult Hca::user_icm_alloc(UserContext &context, unsigned kind, unsigne
     object.destroy = cx5::general_object_destroy_opcode;
     object.type = cx5::steering_memory_object_type;
     object.id = cx5::read_be32(output_ + 8);
-    object.aux = (uint32_t(kind) << 31) | (uint32_t(log_count) << 24) | first;
+    object.aux = (uint32_t(kind) << 30) | (uint32_t(log_count) << 24) | first;
     object.order = ++context.next_order;
     context.objects[slot] = object;
     ++context.live;
@@ -2462,8 +2625,8 @@ Hca::UserResult Hca::user_icm_key(UserContext &context, uint32_t memory, uint32_
     const cx5::UserObject &piece = context.objects[memory - 1];
     if (piece.destroy != cx5::general_object_destroy_opcode || piece.type != cx5::steering_memory_object_type)
         return UserResult::refused;
-    const unsigned kind = piece.aux >> 31, log_count = (piece.aux >> 24) & 0x1f;
-    if (!icm_[kind].bits) return UserResult::refused;
+    const unsigned kind = piece.aux >> 30, log_count = (piece.aux >> 24) & 0x1f;
+    if (kind >= icm_kinds || !icm_[kind].bits) return UserResult::refused;
     if (!transport.ready() || !transport.initialized || transport.quarantined) return UserResult::failed;
     uint32_t slot = 0;
     while (slot < context.capacity && context.objects[slot].destroy)
@@ -2588,6 +2751,9 @@ bool Hca::query_ethernet_caps(EthernetCaps &caps) {
     caps.cqe_compression = cx5::get_bits(cap, 4096, 0x5BF, 1) != 0;
     caps.cqe_compression_timeout = unsigned(cx5::get_bits(cap, 4096, 0x5C0, 16));
     caps.cqe_compression_max_num = unsigned(cx5::get_bits(cap, 4096, 0x5D0, 16));
+    caps.cqe_compression_enhanced = cx5::get_bits(cap, 4096, 0x5B0, 1) != 0;
+    caps.cqe_mini_stride_index = cx5::get_bits(cap, 4096, 0x5BC, 1) != 0;
+    caps.cqe_compression_128 = cx5::get_bits(cap, 4096, 0x5BE, 1) != 0;
     // Ethernet offload capabilities are a separate capability type: op_mod
     // 3 is capability type 1 (Ethernet) with GET_CUR. They are not in the
     // general block.
@@ -2705,35 +2871,86 @@ bool Hca::ethernet_cq_arm(EthernetQueues &q, bool rx, bool tx) {
     if (!q.eq_live[0]) return false;
     // The ordinary path tracks its consumer per direction; arming must use
     // that value, not the RC CQ's field, or the record would be reset to zero.
-    auto arm = [&](HardwareCQ &cq, uint32_t consumer, bool second) -> bool {
+    auto arm = [&](HardwareCQ &cq, uint32_t consumer, bool second, bool owned = true) -> bool {
         if (!cq.object.live || !cq.buffer.cpu) return false;
         const uint32_t sn = cq.arm_sn & 3;
         // REQ_NOT (0): ordinary completions notify; REQ_NOT_SOL would ask for
         // solicited events only.
         const uint32_t word = (sn << 28) | (consumer & 0xffffff);
-        cx5::write_be32(cq.buffer.cpu + cq.dbr_offset, consumer & 0xffffff);
+        // The consumer record belongs to whoever polls the queue. A send
+        // queue serviced on its own may be polled at this moment by its
+        // owner, which writes the record at every completion; writing an
+        // older value over it here would move it backwards. Arming with a
+        // consumer that has since advanced only raises the event at once.
+        if (owned) cx5::write_be32(cq.buffer.cpu + cq.dbr_offset, consumer & 0xffffff);
         cx5::write_be32(cq.buffer.cpu + cq.dbr_offset + 4, word);
         publish_dma();
         return second ? transport.write_cq_arm2(cq.object.id, word) : transport.write_cq_arm(cq.object.id, word);
     };
     // Arm every completion queue first, then each event queue that reports
     // them: an EQ must not be armed before the CQs it names.
+    // A channel arms its own completion queues and event queue.
     if (rx)
         for (unsigned i = 0; i < q.rx_count; ++i) {
             auto &queue = q.rx[i];
+            if (q.channels && q.rx_workers && i % q.rx_workers) continue;
             if (queue.cq.object.live && !arm(queue.cq, queue.consumer, queue.uar2)) return false;
         }
     if (tx)
         for (unsigned i = 0; i < q.tx_count; ++i) {
             auto &queue = q.tx_at(i);
-            if (queue.cq.object.live && !arm(queue.cq, queue.consumer, queue.uar2)) return false;
+            if (q.channel_tx && q.rx_workers && i % q.rx_workers) continue;
+            if (queue.cq.object.live &&
+                !arm(queue.cq, __atomic_load_n(&queue.consumer, __ATOMIC_RELAXED), queue.uar2, !q.tx_lanes))
+                return false;
         }
-    for (unsigned index = 0; index < EthernetQueues::ethernet_eq_count; ++index) {
+    for (unsigned index = 0; index < EthernetQueues::ethernet_eq_shared; ++index) {
         if (!q.eq_live[index]) continue;
         const uint32_t eq_word = (q.eq_consumer[index] & 0xffffff) | (q.eq[index].id << 24);
         if (!transport.write_eq_ci(eq_word, true)) return false;
     }
     return true;
+}
+
+unsigned Hca::ethernet_channel_drain(EthernetQueues &q, unsigned worker) {
+    if (!worker || worker > q.channels) return 0;
+    bool rx = false, tx = false;
+    return ethernet_eq_drain(q, EthernetQueues::channel_eq(worker), rx, tx);
+}
+
+bool Hca::ethernet_channel_arm(EthernetQueues &q, unsigned worker) {
+    if (!worker || worker > q.channels || !q.rx_live || !q.rx_workers) return false;
+    const unsigned index = EthernetQueues::channel_eq(worker);
+    if (!q.eq_live[index]) return false;
+    // Completion queues first, then the event queue that reports them. Each
+    // write is one store, so channels arm beside each other without a lock.
+    for (unsigned i = worker; i < q.rx_count; i += q.rx_workers) {
+        auto &queue = q.rx[i];
+        HardwareCQ &cq = queue.cq;
+        if (!cq.object.live || !cq.buffer.cpu) return false;
+        const uint32_t word = ((cq.arm_sn & 3) << 28) | (queue.consumer & 0xffffff);
+        cx5::write_be32(cq.buffer.cpu + cq.dbr_offset, queue.consumer & 0xffffff);
+        cx5::write_be32(cq.buffer.cpu + cq.dbr_offset + 4, word);
+        publish_dma();
+        if (!(queue.uar2 ? transport.write_cq_arm2(cq.object.id, word) : transport.write_cq_arm(cq.object.id, word)))
+            return false;
+    }
+    // Its send completion queues: the consumer record is the queue owner's
+    // to write, so only the request goes out (see ethernet_cq_arm).
+    if (q.channel_tx)
+        for (unsigned i = worker; i < q.tx_count; i += q.rx_workers) {
+            auto &queue = q.tx_at(i);
+            HardwareCQ &cq = queue.cq;
+            if (!cq.object.live || !cq.buffer.cpu) return false;
+            const uint32_t consumer = __atomic_load_n(&queue.consumer, __ATOMIC_RELAXED);
+            const uint32_t word = ((cq.arm_sn & 3) << 28) | (consumer & 0xffffff);
+            cx5::write_be32(cq.buffer.cpu + cq.dbr_offset + 4, word);
+            publish_dma();
+            if (!(queue.uar2 ? transport.write_cq_arm2(cq.object.id, word)
+                             : transport.write_cq_arm(cq.object.id, word)))
+                return false;
+        }
+    return transport.write_eq_ci((q.eq_consumer[index] & 0xffffff) | (q.eq[index].id << 24), true);
 }
 
 static const uint8_t ethernet_rss_key[40] = {0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67,
@@ -2890,6 +3107,9 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
                 ring = nullptr;
             }
             q.rx_workers = 0;
+            q.channels = 0;
+            q.channel_tx = false;
+            q.spare0 = false;
             q.owned = false;
             q.rx_count = 0;
             q.rqt_entries = 0;
@@ -2910,20 +3130,59 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
     bool deep_lro = false;
     q.step = 1;
     if (!alloc_pd(q.pd) || (q.step = 2, !ethernet_eq_create(q, 0, vector0))) goto failure;
+    // The key for sends that leave their payload in the stack's buffers. A
+    // card that refuses it sends everything through the copy, as before.
+    q.tx_direct_key = 0;
+    if (ethernet_tx_held_release && !q.tx_direct.live) {
+        if (++next_key_ == 0) ++next_key_;
+        bytes = cx5::create_physical_mkey(input_, sizeof(input_), q.pd.id, next_key_);
+        if (bytes && create(q.tx_direct, bytes))
+            q.tx_direct_key = (q.tx_direct.id << 8) | next_key_;
+        else if (transport.quarantined)
+            goto failure;
+    }
     // A second vector gives the odd-indexed CQs a second event queue. It must
     // exist before any completion queue names it. Without it every queue
     // falls back to EQ0; a quarantined EQ creation fails the whole pair.
     if (vector1 != 0xff && !ethernet_eq_create(q, 1, vector1)) {
         if (transport.quarantined) goto failure;
     }
+    // Channels: an event queue and a vector for each receive worker after the
+    // first, all of them or none.
+    q.channels = 0;
+    q.channel_tx = false;
+    q.spare0 = false;
+    if (rx_workers > 1 && rx_workers <= EthernetQueues::ethernet_rx_workers_max &&
+        ethernet_channel_vectors >= rx_workers - 1 && vector0 != 0xff) {
+        unsigned made = 0;
+        for (unsigned worker = 1; worker < rx_workers; ++worker, ++made)
+            if (!ethernet_eq_create(q, EthernetQueues::channel_eq(worker),
+                                    uint8_t(ethernet_channel_vector_base + worker - 1)))
+                break;
+        if (made == rx_workers - 1) {
+            q.channels = made;
+            q.channel_tx = ethernet_channel_tx;
+            q.spare0 = ethernet_spare0 && rx_workers > 1 && rx_count > rx_workers - 1;
+        } else {
+            if (transport.quarantined) goto failure;
+            for (unsigned worker = 1; worker <= made; ++worker)
+                if (!ethernet_eq_destroy(q, EthernetQueues::channel_eq(worker))) goto failure;
+        }
+    }
     q.step = 3;
     for (unsigned i = 0; i < tx_count; ++i) {
         TxQueue &t = q.tx_at(i);
-        t.eqn = ((i & 1) && q.eq_live[1]) ? q.eq[1].id : q.eq[0].id;
+        t.eqn = q.channel_tx && i % rx_workers ? q.eq[EthernetQueues::channel_eq(i % rx_workers)].id
+                : ((i & 1) && q.eq_live[1])    ? q.eq[1].id
+                                               : q.eq[0].id;
         t.uar2 = ((i & 1) && eth_uar2_mapped_);
-        if (!create_cq(t.cq, t.eqn, uar_page_index(t.uar2 ? eth_uar2_ : (eth_uar_.live ? eth_uar_ : uar_))))
-            goto failure;
-        if (t.sq_page.allocate(transport.mapper(), 8192)) goto failure;
+        cq_period_ = ethernet_tx_cq_period;
+        cq_count_ = ethernet_tx_cq_count;
+        const bool cq_made = create_cq(
+            t.cq, t.eqn, uar_page_index(t.uar2 ? eth_uar2_ : (eth_uar_.live ? eth_uar_ : uar_)), TxQueue::cq_log);
+        cq_period_ = cq_count_ = 0;
+        if (!cq_made) goto failure;
+        if (t.sq_page.allocate(transport.mapper(), TxQueue::sq_bytes + 4096)) goto failure;
     }
     q.step = 3;
     // The deeper RX geometry is selected only by the explicit software-LRO
@@ -2932,18 +3191,31 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
     deep_lro = software_lro;
     // Only the deep software set, whose poll path expands blocks, and only
     // when the device reports the capability. Everything else is unchanged.
-    q.cqe_compress = deep_lro && caps.valid && caps.cqe_compression;
+    // The request chooses none, the basic layout, or the device's own
+    // preference: the enhanced layout where it reports that one, as Linux
+    // chooses (mlx5e_build_rx_cq_param).
+    q.cqe_cap = caps.valid && caps.cqe_compression;
+    q.cqe_cap_enhanced = q.cqe_cap && caps.cqe_compression_enhanced;
+    q.cqe_layout = deep_lro ? cx5::ethernet_cqe_layout_for(ethernet_cqe_request, q.cqe_cap, q.cqe_cap_enhanced)
+                            : cx5::EthernetCqeLayout::none;
+    q.cqe_compress = q.cqe_layout != cx5::EthernetCqeLayout::none;
     q.cqe_compress_timeout = uint16_t(caps.cqe_compression_timeout);
     q.cqe_compress_max = uint16_t(caps.cqe_compression_max_num);
     for (unsigned i = 0; i < rx_count; ++i) {
         RxQueue &rx = q.rx[i];
-        const uint32_t eqn = ((i & 1) && q.eq_live[1]) ? q.eq[1].id : q.eq[0].id;
+        const uint32_t eqn = q.channels && i % rx_workers ? q.eq[EthernetQueues::channel_eq(i % rx_workers)].id
+                             : ((i & 1) && q.eq_live[1])  ? q.eq[1].id
+                                                          : q.eq[0].id;
         rx.eqn = eqn;
         rx.uar2 = ((i & 1) && eth_uar2_mapped_);
         rx.geometry = ethernet_rx_geometry(deep_lro);
-        if (!create_cq(rx.cq, eqn, uar_page_index(rx.uar2 ? eth_uar2_ : (eth_uar_.live ? eth_uar_ : uar_)),
-                       rx.geometry.log, rx.geometry.log <= 6, q.cqe_compress))
-            goto failure;
+        cq_period_ = ethernet_rx_cq_period;
+        cq_count_ = ethernet_rx_cq_count;
+        const bool cq_made =
+            create_cq(rx.cq, eqn, uar_page_index(rx.uar2 ? eth_uar2_ : (eth_uar_.live ? eth_uar_ : uar_)),
+                      rx.geometry.log, rx.geometry.log <= 6, q.cqe_layout);
+        cq_period_ = cq_count_ = 0;
+        if (!cq_made) goto failure;
         if (rx.rq_page.allocate(transport.mapper(), rx.geometry.rq_span())) goto failure;
     }
     q.step = 4;
@@ -2956,6 +3228,10 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
     // queue 0 is named by a direct TIR, so the rest stay idle until the
     // indirect table replaces it; creating them now keeps the layout fixed.
     q.step = 6;
+    // One queue counter for every receive queue: it counts the packets the
+    // card dropped because no buffer was posted. The queues run without it.
+    header(0x771);
+    (void)create(q.q_counter, 16);
     for (unsigned i = 0; i < rx_count; ++i) {
         RxQueue &rx = q.rx[i];
         // The RQ ring and page count match the selected geometry. The public
@@ -2968,6 +3244,8 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
         else
             bytes = cx5::encode_create_rq_pages(input_, sizeof(input_), q.pd.id, rx.cq.object.id, rq_dbr,
                                                 rx.rq_page.dma, rx.geometry.log, rx.geometry.rq_pages());
+        if (bytes && rq_ts_format_) cx5::set_bits(input_ + 32, 240, 0x1a, 2, rq_ts_format_);
+        if (bytes && q.q_counter.live) input_[32 + 12] = uint8_t(q.q_counter.id); // rqc.counter_set_id
         if (!bytes || !create(rx.rq, bytes)) goto failure;
         bytes = cx5::encode_modify_rq(input_, sizeof(input_), rx.rq.id, cx5::QueueState::reset, cx5::QueueState::ready);
         if (!bytes || !call(bytes)) goto failure;
@@ -3078,8 +3356,18 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
         // narrows the ordinary table to one entry.
         q.rqt_entries = rqt_queues;
         spread = rqt_queues > 1;
-        for (unsigned i = 0; i < rqt_queues; ++i)
-            ethernet_rqt_[i] = q.rx[i % q.rx_count].rq.id;
+        if (q.spare0 && rqt_queues > 1) {
+            // Only the channels' queues, in turn.
+            unsigned next = 0;
+            for (unsigned i = 0; i < rqt_queues; ++i) {
+                while (next % q.rx_workers == 0)
+                    next = (next + 1) % q.rx_count;
+                ethernet_rqt_[i] = q.rx[next].rq.id;
+                next = (next + 1) % q.rx_count;
+            }
+        } else
+            for (unsigned i = 0; i < rqt_queues; ++i)
+                ethernet_rqt_[i] = q.rx[i % q.rx_count].rq.id;
         bytes = cx5::encode_create_rqt(input_, sizeof(input_), ethernet_rqt_, rqt_queues);
         if (!bytes) {
             q.fail_reason = 1;
@@ -3159,9 +3447,11 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
     q.step = 8;
     for (unsigned i = 0; i < tx_count; ++i) {
         TxQueue &t = q.tx_at(i);
-        bytes = cx5::encode_create_sq(input_, sizeof(input_), q.pd.id, t.cq.object.id, q.tis.id,
-                                      uar_page_index(t.uar2 ? eth_uar2_ : (eth_uar_.live ? eth_uar_ : uar_)),
-                                      t.sq_page.dma + 4096, t.sq_page.dma, 6);
+        bytes = cx5::encode_create_sq_pages(input_, sizeof(input_), q.pd.id, t.cq.object.id, q.tis.id,
+                                            uar_page_index(t.uar2 ? eth_uar2_ : (eth_uar_.live ? eth_uar_ : uar_)),
+                                            t.sq_page.dma + TxQueue::sq_bytes, t.sq_page.dma, TxQueue::sq_log,
+                                            TxQueue::sq_pages);
+        if (bytes && sq_ts_format_) cx5::set_bits(input_ + 32, 240, 0x1a, 2, sq_ts_format_);
         if (!bytes || !create(t.sq, bytes)) goto failure;
         bytes = cx5::encode_modify_sq(input_, sizeof(input_), t.sq.id, cx5::QueueState::reset, cx5::QueueState::ready);
         if (!bytes || !call(bytes)) goto failure;
@@ -3200,7 +3490,7 @@ bool Hca::ethernet_create(EthernetQueues &q, uint8_t vector0, uint8_t vector1, b
     q.rx_live = false;
     for (unsigned i = 0; i < tx_count; ++i) {
         q.tx_at(i).fault = false;
-        q.tx_at(i).ring.clear();
+        ethernet_tx_ring_drop(q.tx_at(i));
     }
     q.rx_ring.clear();
     q.mode = EthernetQueues::Mode::off;
@@ -3230,6 +3520,16 @@ failure:
 // of the receive queue and the last TIR written decides it. A refusal part
 // of the way through is undone; if that fails too the set is left with
 // merging accepted (lro_hw_merge_seen), which is safe either way.
+// QUERY_Q_COUNTER: packets the card dropped on these receive queues for
+// want of a posted buffer, since the queues were made.
+bool Hca::ethernet_out_of_buffer(EthernetQueues &q, uint32_t &dropped) {
+    if (!q.owned || !q.q_counter.live || transport.quarantined) return false;
+    header(0x773);
+    input_[31] = uint8_t(q.q_counter.id);
+    if (!call(32, 256)) return false;
+    dropped = cx5::read_be32(output_ + 0x30);
+    return true;
+}
 bool Hca::ethernet_lro_merge(EthernetQueues &q, bool on) {
     if (!q.owned || !q.live || !q.lro || !q.lro_general || !q.lro_software || q.lro_experimental || !q.rss ||
         !q.lro_hw_timeout || !q.lro_max_payload || transport.quarantined)
@@ -3299,8 +3599,12 @@ bool Hca::ethernet_destroy(EthernetQueues &q) {
             }
         }
         if (!destroy(t.sq, cx5::cmd_destroy_sq)) return false;
+        // The card can no longer read what this queue's sends pointed at.
+        ethernet_tx_drop_held(t);
     }
     if (!ethernet_tx_release(q)) return false;
+    // This path may sleep: what the staging rings held by reference goes.
+    ethernet_tx_orphans_free();
     for (unsigned i = q.rx_count; i-- > 0;) {
         RxQueue &rx = q.rx[i];
         if (!transport.detached()) {
@@ -3314,6 +3618,7 @@ bool Hca::ethernet_destroy(EthernetQueues &q) {
         if (!destroy(rx.rq, cx5::cmd_destroy_rq)) return false;
     }
     if (!ethernet_rx_release(q)) return false;
+    if (!destroy(q.q_counter, 0x772)) return false;
     if (!destroy(q.tis, cx5::cmd_destroy_tis)) return false;
     if (!destroy(q.td, cx5::cmd_dealloc_transport_domain)) return false;
     // A receive CQ is destroyed after its pool is released, and every CQ
@@ -3328,6 +3633,8 @@ bool Hca::ethernet_destroy(EthernetQueues &q) {
         if (q.tx_at(i).sq_page.release()) return false;
     for (unsigned i = 0; i < q.rx_count; ++i)
         if (q.rx[i].rq_page.release()) return false;
+    if (!destroy(q.tx_direct, 0x202)) return false;
+    q.tx_direct_key = 0;
     if (!dealloc_pd(q.pd)) return false;
     // The generation is fully torn down; only now may the extra transmit
     // backing be freed. tx_count guards every accessor above.
@@ -3340,6 +3647,9 @@ bool Hca::ethernet_destroy(EthernetQueues &q) {
         ring = nullptr;
     }
     q.rx_workers = 0;
+    q.channels = 0;
+    q.channel_tx = false;
+    q.spare0 = false;
     q.rx_count = 0;
     q.tx_count = 0;
     q.rqt_entries = 0;
@@ -4427,7 +4737,12 @@ bool Hca::ethernet_rx_open(EthernetQueues &q, unsigned index) {
     const size_t size = size_t(geom.pool_bytes());
     const size_t alignment = size_t(1) << geom.page_log;
     const size_t allocation = size + (geom.page_log > 12 ? alignment : 0);
-    if (rx.pool.allocate(transport.mapper(), allocation)) return false;
+    q.open_failed(1, index, 0);
+    if (!ethernet_pool_take(allocation, rx.pool)) {
+        rx.pool.may_piece = true;
+        const IOReturn result = rx.pool.allocate(transport.mapper(), allocation);
+        if (result) return q.open_failed(1, index, uint32_t(result));
+    }
     uint64_t dma = rx.pool.dma;
     uint8_t *cpu = rx.pool.cpu;
     if (geom.page_log > 12) {
@@ -4439,7 +4754,7 @@ bool Hca::ethernet_rx_open(EthernetQueues &q, unsigned index) {
             rx.pool.release();
             rx.pool_cpu = nullptr;
             rx.pool_dma = 0;
-            return false;
+            return q.open_failed(2, index, 0);
         }
         dma = aligned;
         cpu = rx.pool.cpu + delta;
@@ -4468,6 +4783,8 @@ bool Hca::ethernet_rx_open(EthernetQueues &q, unsigned index) {
         return false;
     }
     if (!register_mr(rx.mr, q.pd.id, dma, size, rx.pages, pages, 1, rx.key, geom.page_log)) {
+        q.open_failed(3, index,
+                      (uint32_t(transport.last.firmware_status) << 24) | (transport.last.syndrome & 0xffffff));
 #ifdef CX5_NATIVE_TEST
         fprintf(stderr, "rx%u: mr pd=%u pages=%zu status=%u syndrome=%x\n", index, q.pd.id, pages,
                 transport.last.firmware_status, transport.last.syndrome);
@@ -4608,6 +4925,21 @@ bool Hca::ethernet_ip_rx_poll(EthernetQueues &q) {
     for (unsigned i = 0; i < q.rx_count; ++i)
         indexes[i] = i;
     return ethernet_ip_rx_poll_impl(q, q.rx_ring, q.rx_rr, indexes, q.rx_count);
+}
+
+bool Hca::ethernet_rx_shard_pending(const EthernetQueues &q, unsigned worker, unsigned workers) const {
+    if (!q.rx_live || workers != q.rx_workers || worker >= workers) return false;
+    if (q.rx_shard(worker).count()) return true;
+    for (unsigned i = worker; i < q.rx_count; i += workers) {
+        const auto &rx = q.rx[i];
+        // A fault or an open block is the poll's to deal with.
+        if (rx.fault || rx.cqe_block.left) return true;
+        const uint32_t entries = 1u << rx.geometry.log;
+        const auto *slot = static_cast<const volatile uint8_t *>(
+            static_cast<const void *>(rx.cq.buffer.cpu + (rx.consumer & (entries - 1)) * 64));
+        if (cx5::ethernet_cqe_slot_ready(slot, rx.consumer, rx.geometry.log, q.cqe_layout)) return true;
+    }
+    return false;
 }
 
 bool Hca::ethernet_ip_rx_poll_shard(EthernetQueues &q, unsigned worker, unsigned workers, unsigned *consumed) {
@@ -4909,8 +5241,8 @@ void software_lro_start(SoftwareLroAccumulator &acc, uint8_t *frame, const Softw
 }
 
 bool software_lro_stage_enabled(const Hca::EthernetQueues &q, const Hca::RxQueue &rx) {
-    return q.lro_software && q.rx_workers == 8 && q.rx_count == 8 && rx.geometry.slots() == 512 &&
-           rx.geometry.credits == Hca::ethernet_rx_deep_credits;
+    return q.lro_software && Hca::ethernet_profile_size(q.rx_count) && q.rx_workers == q.rx_count &&
+           rx.geometry.slots() == 512 && rx.geometry.credits == Hca::ethernet_rx_deep_credits;
 }
 
 void software_lro_begin(SoftwareLroAccumulator &acc, cx5::EthernetRxRing &ring, bool stage_enabled, uint8_t *frame,
@@ -5050,7 +5382,7 @@ void software_lro_hw_aggregate(SoftwareLroAccumulator &acc, cx5::EthernetRxRing 
 // joined to the TCP segment before it or passed on as it is.
 void software_lro_consume(SoftwareLroAccumulator &acc, Hca::EthernetQueues &q, cx5::EthernetRxRing &ring,
                           bool stage_enabled, unsigned index, Hca::RxQueue &rx, const uint8_t mac[6],
-                          const uint8_t own[6], bool promiscuous, uint8_t *frame,
+                          const uint8_t own[6], bool promiscuous, bool no_merge, uint8_t *frame,
                           const cx5::EthernetCompletion &completion) {
     // An aggregate the device made, where it was asked to. One that was in
     // flight when merging was turned off again is as good as any other.
@@ -5093,7 +5425,9 @@ void software_lro_consume(SoftwareLroAccumulator &acc, Hca::EthernetQueues &q, c
     }
     const uint16_t bytes = uint16_t(completion.bytes);
     const auto claim = software_lro_claim(frame, bytes, completion);
-    const unsigned limit = software_lro_gap(rx.geometry);
+    // One segment an aggregate where the stack cannot be told a count: every
+    // frame then goes on alone.
+    const unsigned limit = no_merge ? 1u : software_lro_gap(rx.geometry);
     SoftwareLroFrame parsed{};
     // A frame from a VLAN is never merged here: it goes on alone with its tag.
     const bool eligible = !completion.vlan && claim != cx5::EthernetRxChecksum::none &&
@@ -5116,7 +5450,8 @@ void software_lro_consume(SoftwareLroAccumulator &acc, Hca::EthernetQueues &q, c
     }
     if (!acc.frame) {
         // A PSH-bearing frame can only finish an aggregate, never start one.
-        if (parsed.psh) {
+        // Nothing is held where nothing may be joined.
+        if (parsed.psh || no_merge) {
             software_lro_push_direct(ring, index, rx, frame, bytes, parsed, claim);
             return;
         }
@@ -5151,7 +5486,7 @@ void software_lro_consume(SoftwareLroAccumulator &acc, Hca::EthernetQueues &q, c
         : joined == SoftwareLroJoinResult::payload_frame_limit ? SoftwareLroSealReason::payload_frame_limit
                                                                : SoftwareLroSealReason::mismatch;
     software_lro_seal(acc, ring, index, rx, reason);
-    if (parsed.psh) {
+    if (parsed.psh || no_merge) {
         software_lro_push_direct(ring, index, rx, frame, bytes, parsed, claim);
         return;
     }
@@ -5188,6 +5523,7 @@ bool Hca::ethernet_rx_poll_queue(EthernetQueues &q, cx5::EthernetRxRing &ring, u
     const bool lro_stage = software_lro_stage_enabled(q, rx);
     SoftwareLroAccumulator software{};
     bool any = false;
+    const bool enhanced = q.cqe_layout == cx5::EthernetCqeLayout::enhanced;
     for (unsigned round = 0; round < budget; ++round) {
         auto *entry = rx.cq.buffer.cpu + (rx.consumer & (entries - 1)) * 64;
         // The slot this pass consumes. `entry` is redirected to the expanded
@@ -5196,28 +5532,49 @@ bool Hca::ethernet_rx_poll_queue(EthernetQueues &q, cx5::EthernetRxRing &ring, u
         uint8_t *const cq_slot = entry;
         uint8_t expanded[64];
         const bool in_block = rx.cqe_block.left != 0;
+        // The lap the decoder checks the owner bit against. An ordinary
+        // completion on an enhanced CQ is told by its validity byte alone,
+        // as Linux tells it, so its owner bit is taken as it stands.
+        uint32_t decode_consumer = rx.consumer;
         if (!in_block) {
-            const uint8_t op_own = static_cast<volatile uint8_t *>(static_cast<void *>(entry))[63];
-            if ((op_own & 1) != ((rx.consumer >> rx.geometry.log) & 1)) break; // not complete yet
-            acquire_dma();
+            // The enhanced layout tells a written slot by its validity byte,
+            // and an array's opcode bits are its count, so the slot is known
+            // to be an ordinary completion before INVALID means anything.
+            uint8_t op_own;
+            if (enhanced) {
+                if (!cx5::ethernet_cqe_slot_ready(entry, rx.consumer, rx.geometry.log, q.cqe_layout)) break;
+                acquire_dma();
+                op_own = entry[63];
+                decode_consumer = uint32_t(op_own & 1) << rx.geometry.log;
+            } else {
+                op_own = static_cast<volatile uint8_t *>(static_cast<void *>(entry))[63];
+                if ((op_own & 1) != ((rx.consumer >> rx.geometry.log) & 1)) break; // not complete yet
+                acquire_dma();
+            }
+            const bool array = enhanced && cx5::ethernet_cqe_compressed(op_own);
             // An INVALID (15) or overrun control CQE is never "nothing to do":
             // it means the ring is out of sync and delivery must stop. Only this
             // queue stops; the other keeps serving.
-            if ((op_own >> 4) == 15) {
+            if (!array && (op_own >> 4) == 15) {
                 software_lro_seal(software, ring, index, rx, SoftwareLroSealReason::bad_input_cq);
                 ++rx.malformed;
                 rx.fault = true;
                 break;
             }
             if (cx5::ethernet_cqe_compressed(op_own)) {
-                // A title. Its count may not exceed the receives outstanding on
-                // this queue, and a CQ that was not created compressing never
-                // produces one.
+                // A title, or in the enhanced layout a mini array. Its count
+                // may not exceed the receives outstanding on this queue, and
+                // a CQ that was not created compressing never produces one.
                 const uint32_t outstanding = rx.producer - rx.harvest;
-                if (!q.cqe_compress ||
-                    !cx5::ethernet_cqe_block_begin(rx.cqe_block, entry,
-                                                   rx.cq.buffer.cpu + ((rx.consumer + 1) & (entries - 1)) * 64,
-                                                   outstanding < entries ? outstanding : entries)) {
+                const uint32_t limit = outstanding < entries ? outstanding : entries;
+                const uint8_t *const beside =
+                    rx.cq.buffer.cpu + ((rx.consumer + (enhanced ? entries - 1 : 1)) & (entries - 1)) * 64;
+                const bool begun = !q.cqe_compress ? false
+                                   : enhanced
+                                       ? cx5::ethernet_cqe_enhanced_begin(
+                                             rx.cqe_block, rx.cqe_block.title_behind ? beside : nullptr, entry, limit)
+                                       : cx5::ethernet_cqe_block_begin(rx.cqe_block, entry, beside, limit);
+                if (!begun) {
                     software_lro_seal(software, ring, index, rx, SoftwareLroSealReason::bad_input_cq);
                     ++rx.cqe_block_refused;
                     ++rx.malformed;
@@ -5227,7 +5584,17 @@ bool Hca::ethernet_rx_poll_queue(EthernetQueues &q, cx5::EthernetRxRing &ring, u
                 ++rx.cqe_blocks;
             }
         }
-        if (rx.cqe_block.left) {
+        const bool from_block = rx.cqe_block.left != 0;
+        if (from_block && enhanced) {
+            cx5::ethernet_cqe_enhanced_next(rx.cqe_block, rx.consumer, rx.geometry.log, expanded);
+            entry = expanded;
+            decode_consumer = rx.consumer;
+            ++rx.cqe_block_packets;
+            // The device wrote only the array's own slot. Give every slot the
+            // array covers this lap's validity byte, so that one the device
+            // keeps skipping is never 256 laps stale and taken for written.
+            cq_slot[62] = uint8_t(rx.consumer >> rx.geometry.log);
+        } else if (from_block) {
             cx5::ethernet_cqe_block_next(rx.cqe_block, cq_slot, rx.consumer, rx.geometry.log, expanded);
             entry = expanded;
             ++rx.cqe_block_packets;
@@ -5238,7 +5605,7 @@ bool Hca::ethernet_rx_poll_queue(EthernetQueues &q, cx5::EthernetRxRing &ring, u
             cq_slot[63] = uint8_t(0xf0 | ((rx.consumer >> rx.geometry.log) & 1));
         }
         cx5::EthernetCompletion completion;
-        if (!cx5::decode_ethernet_cqe(entry, rx.consumer, rx.geometry.log, completion)) {
+        if (!cx5::decode_ethernet_cqe(entry, decode_consumer, rx.geometry.log, completion)) {
             software_lro_seal(software, ring, index, rx, SoftwareLroSealReason::bad_input_cq);
             ++rx.malformed;
             rx.fault = true;
@@ -5268,7 +5635,7 @@ bool Hca::ethernet_rx_poll_queue(EthernetQueues &q, cx5::EthernetRxRing &ring, u
         if (completion.vlan) ++rx.vlan_frames;
         if (q.lro_software) {
             software_lro_consume(software, q, ring, lro_stage, index, rx, mac, permanent_mac, ethernet_promiscuous_,
-                                 frame, completion);
+                                 ethernet_lro_no_merge, frame, completion);
         } else {
             // Ordinary frames have no fixed length or sequence. Validate the
             // completion and the wire length, admit only destinations this port
@@ -5369,6 +5736,9 @@ bool Hca::ethernet_rx_poll_queue(EthernetQueues &q, cx5::EthernetRxRing &ring, u
         ++rx.completions;
         ethernet_rx_replenish(q, index);
         ++rx.consumer;
+        // An ordinary completion is the title of a mini array that follows
+        // it (enhanced layout); it stays in its slot until then.
+        rx.cqe_block.title_behind = enhanced && !from_block;
         cx5::write_be32(rx.cq.buffer.cpu + rx.cq.dbr_offset, rx.consumer & 0xffffff);
         publish_dma();
     }
@@ -5453,13 +5823,20 @@ bool Hca::ethernet_tx_open(EthernetQueues &q, unsigned index) {
     if (!q.live || !t.sq.live || t.state != 1) return false;
     if (t.mr.live || t.pool.cpu) return false;
     constexpr uint32_t pool = EthernetQueues::tx_slots * EthernetQueues::tx_stride;
-    if (t.pool.allocate(transport.mapper(), pool)) return false;
+    q.open_failed(4, index, 0);
+    if (!ethernet_pool_take(pool, t.pool)) {
+        t.pool.may_piece = true;
+        const IOReturn result = t.pool.allocate(transport.mapper(), pool);
+        if (result) return q.open_failed(4, index, uint32_t(result));
+    }
     const size_t pages = cx5::kernel_page_list(t.pool.dma, pool, t.pages, sizeof(t.pages) / sizeof(t.pages[0]));
     if (!pages) {
         t.pool.release();
         return false;
     }
     if (!register_mr(t.mr, q.pd.id, t.pool.dma, pool, t.pages, pages, 1, t.key, 12)) {
+        q.open_failed(5, index,
+                      (uint32_t(transport.last.firmware_status) << 24) | (transport.last.syndrome & 0xffffff));
         if (!transport.quarantined) t.pool.release();
         return false;
     }
@@ -5511,17 +5888,17 @@ bool Hca::ethernet_sq_nop(EthernetQueues &q, unsigned index, uint16_t blocks) {
     // One NOP per remaining block (opcode 0x00, DS=1), as the reference driver
     // posts them. The work-element index is the monotonic 16-bit counter; the
     // ring block is only where the NOP lives.
-    if (!blocks || blocks > cx5::ethernet_sq_blocks) return false;
+    if (!blocks || blocks > TxQueue::sq_blocks) return false;
     TxQueue &t = q.tx_at(index);
     for (uint16_t step = 0; step < blocks; ++step) {
-        const uint16_t block = uint16_t(t.producer & (cx5::ethernet_sq_blocks - 1));
+        const uint16_t block = uint16_t(t.producer & (TxQueue::sq_blocks - 1));
         auto *wqe = t.sq_page.cpu + uint64_t(block) * cx5::ethernet_wqe_bytes;
         memset(wqe, 0, cx5::ethernet_wqe_bytes);
         cx5::write_be32(wqe + 0, (uint32_t(uint16_t(t.producer)) << 8) | cx5::ethernet_sq_opcode_nop);
         cx5::write_be32(wqe + 4, (t.sq.id << 8) | 1);
         ++t.producer;
         publish_dma();
-        cx5::write_be32(t.sq_page.cpu + cx5::ethernet_doorbell_offset + cx5::ethernet_send_doorbell_offset,
+        cx5::write_be32(t.sq_page.cpu + TxQueue::sq_bytes + cx5::ethernet_send_doorbell_offset,
                         uint32_t(uint16_t(t.producer)));
         publish_dma();
         if (step + 1 == blocks && !ethernet_ring_doorbell(q, index, wqe)) {
@@ -5570,13 +5947,13 @@ bool Hca::ethernet_post_frame(EthernetQueues &q, unsigned index, const uint8_t *
     uint16_t write_blocks = blocks; // the encoder reports the shape it wrote
     result.segmented = segmented;
     if (segmented) result.segments = uint16_t((payload + mss - 1) / mss);
-    const uint32_t slot = t.posted_head % EthernetQueues::tx_slots;
+    const uint32_t slot = t.slot_of(t.posted_head);
     const uint64_t frame_dma = t.pool.dma + uint64_t(slot) * EthernetQueues::tx_stride;
     // A WQE never crosses the end of the ring, so a shorter tail is filled
     // with NOPs first; the shape is known before anything is written.
-    uint16_t start = uint16_t(t.producer & (cx5::ethernet_sq_blocks - 1));
-    if (uint32_t(start) + blocks > cx5::ethernet_sq_blocks) {
-        const uint16_t pad = uint16_t(cx5::ethernet_sq_blocks - start);
+    uint16_t start = uint16_t(t.producer & (TxQueue::sq_blocks - 1));
+    if (uint32_t(start) + blocks > TxQueue::sq_blocks) {
+        const uint16_t pad = uint16_t(TxQueue::sq_blocks - start);
         if (!ethernet_sq_nop(q, index, pad)) return false;
         result.nop_blocks = pad;
         start = 0;
@@ -5585,7 +5962,7 @@ bool Hca::ethernet_post_frame(EthernetQueues &q, unsigned index, const uint8_t *
     // counter, not the masked block position.
     const uint16_t counter = uint16_t(t.producer);
     auto *wqe = t.sq_page.cpu + uint64_t(start) * cx5::ethernet_wqe_bytes;
-    const size_t room = size_t(cx5::ethernet_sq_blocks - start) * cx5::ethernet_wqe_bytes;
+    const size_t room = size_t(TxQueue::sq_blocks - start) * cx5::ethernet_wqe_bytes;
     if (segmented) {
         if (!cx5::encode_lso_frame(wqe, room, t.sq.id, counter, t.key, frame_dma, request, frame, bytes,
                                    write_blocks)) {
@@ -5602,7 +5979,7 @@ bool Hca::ethernet_post_frame(EthernetQueues &q, unsigned index, const uint8_t *
     // record and the work-element index are the same monotonic counter.
     publish_dma();
     t.producer += blocks;
-    cx5::write_be32(t.sq_page.cpu + cx5::ethernet_doorbell_offset + cx5::ethernet_send_doorbell_offset,
+    cx5::write_be32(t.sq_page.cpu + TxQueue::sq_bytes + cx5::ethernet_send_doorbell_offset,
                     uint32_t(uint16_t(t.producer)));
     publish_dma();
     if (!ethernet_ring_doorbell(q, index, wqe)) {
@@ -5610,7 +5987,7 @@ bool Hca::ethernet_post_frame(EthernetQueues &q, unsigned index, const uint8_t *
         return false;
     }
     if (outcome) *outcome = result;
-    t.posted_start[t.posted_head & 15] = counter;
+    t.posted_start[t.posted_head & TxQueue::posted_mask] = counter;
     ++t.posted_head;
     return true;
 }
@@ -5686,37 +6063,56 @@ const uint8_t *Hca::ethernet_ip_tx_ready(EthernetQueues &q, uint16_t &bytes, boo
     const unsigned queues = q.tx_count;
     for (unsigned offset = 0; offset < queues; ++offset) {
         const unsigned index = (q.tx_rr + offset) % queues;
-        TxQueue &t = q.tx_at(index);
-        if (!t.live || t.fault || !t.pool.cpu) continue;
-        // Capacity, not completion: up to tx_slots frames may be in flight.
-        if (t.posted_head - t.posted_tail >= EthernetQueues::tx_slots) {
-            uint16_t staged = 0;
-            if (dma_blocked && t.ring.head(staged)) *dma_blocked = true;
-            continue;
-        }
-        const uint8_t *frame = t.ring.head(bytes);
+        bool blocked = false;
+        const uint8_t *frame = ethernet_ip_tx_ready_lane(q, index, bytes, &blocked);
+        if (blocked && dma_blocked) *dma_blocked = true;
         if (!frame) continue;
         q.tx_active = index;
         q.tx_rr = (index + 1) % queues;
         return frame;
     }
+    bytes = 0;
     return nullptr;
+}
+
+const uint8_t *Hca::ethernet_ip_tx_ready_lane(EthernetQueues &q, unsigned index, uint16_t &bytes, bool *dma_blocked) {
+    bytes = 0;
+    if (dma_blocked) *dma_blocked = false;
+    if (q.mode != EthernetQueues::Mode::ip || index >= q.tx_count) return nullptr;
+    TxQueue &t = q.tx_at(index);
+    if (!t.live || t.fault || !t.pool.cpu) return nullptr;
+    // Capacity, not completion: up to tx_slots frames may be in flight.
+    if (t.posted_head - t.posted_tail >= EthernetQueues::tx_slots) {
+        uint16_t staged = 0;
+        if (dma_blocked && t.ring.head(staged)) *dma_blocked = true;
+        return nullptr;
+    }
+    return t.ring.head(bytes);
 }
 
 // Post the frame just copied into the active send queue's next slot.
 bool Hca::ethernet_ip_tx_post(EthernetQueues &q, uint16_t bytes) {
-    const unsigned index = q.tx_active;
+    return ethernet_ip_tx_post_lane(q, q.tx_active, bytes);
+}
+
+bool Hca::ethernet_ip_tx_post_lane(EthernetQueues &q, unsigned index, uint16_t bytes) {
+    if (index >= q.tx_count) return false;
+    return ethernet_ip_tx_post_lane(q, index, bytes, q.tx_at(index).ring.head_metadata());
+}
+
+// The same for a frame that never was on the staging ring: its request comes
+// with it.
+bool Hca::ethernet_ip_tx_post_lane(EthernetQueues &q, unsigned index, uint16_t bytes,
+                                   const cx5::EthernetTxMetadata &metadata) {
     if (index >= q.tx_count) return false;
     TxQueue &t = q.tx_at(index);
     if (q.mode != EthernetQueues::Mode::ip || !t.live || t.fault) return false;
-    const cx5::EthernetTxMetadata &request = t.ring.head_metadata();
     const uint32_t limit =
-        (request.flags & cx5::ethernet_tx_lso) ? cx5::ethernet_superpacket_limit : cx5::ethernet_frame_limit;
+        (metadata.flags & cx5::ethernet_tx_lso) ? cx5::ethernet_superpacket_limit : cx5::ethernet_frame_limit;
     if (!bytes || bytes > limit || t.posted_head - t.posted_tail >= EthernetQueues::tx_slots) return false;
-    const uint32_t slot = t.posted_head % EthernetQueues::tx_slots;
-    const cx5::EthernetTxMetadata &metadata = t.ring.head_metadata();
+    const uint32_t slot = t.slot_of(t.posted_head);
     PostOutcome outcome;
-    if (!ethernet_post_frame(q, index, ethernet_ip_tx_buffer(q), bytes, metadata, &outcome)) {
+    if (!ethernet_post_frame(q, index, ethernet_ip_tx_buffer_lane(q, index), bytes, metadata, &outcome)) {
         if (outcome.refused) ++t.lso_refused;
         ++t.errors;
         __atomic_store_n(&t.fault, uint8_t(1), __ATOMIC_RELAXED);
@@ -5735,17 +6131,164 @@ bool Hca::ethernet_ip_tx_post(EthernetQueues &q, uint16_t bytes) {
     return true;
 }
 
+// Every outstanding send at its largest, and one padding to the ring's end.
+static_assert(Hca::TxQueue::slots * cx5::ethernet_gather_max_blocks + cx5::ethernet_gather_max_blocks - 1 <=
+                  Hca::TxQueue::sq_blocks,
+              "the send ring holds a full window of the largest work elements");
+
+int Hca::ethernet_ip_tx_post_reference_lane(EthernetQueues &q, unsigned index, const uint8_t *staged, uint16_t bytes) {
+    if (index >= q.tx_count || !staged || bytes != sizeof(cx5::EthernetTxReference)) return -1;
+    cx5::EthernetTxReference ref;
+    memcpy(&ref, staged, sizeof ref);
+    TxQueue &t = q.tx_at(index);
+    if (!t.live || t.fault || t.posted_head - t.posted_tail >= EthernetQueues::tx_slots) return -1;
+    if (ethernet_ip_tx_post_gather_lane(q, index, ref.bytes, ref.metadata, ref.headers, ref.headers_bytes, ref.pieces,
+                                        ref.count, ref.cookie, ref.generation))
+        return 1;
+    if (!t.live || t.fault) return -1;
+    // Checked when it was staged, so this is not expected: the frame is
+    // lost like any other the card would not take.
+    ++t.errors;
+    if (ethernet_tx_held_release && ref.cookie) ethernet_tx_held_release(ref.cookie);
+    ethernet_tx_unhold(ref.generation, held_refused);
+    return 0;
+}
+
+void Hca::ethernet_tx_ring_drop(TxQueue &t) {
+    uint16_t bytes = 0;
+    while (const uint8_t *staged = t.ring.head(bytes)) {
+        if ((t.ring.head_metadata().flags & cx5::ethernet_tx_by_reference) &&
+            bytes == sizeof(cx5::EthernetTxReference)) {
+            cx5::EthernetTxReference ref;
+            memcpy(&ref, staged, sizeof ref);
+            ethernet_tx_unhold(ref.generation, held_ring);
+            const unsigned room = sizeof ethernet_tx_orphans / sizeof ethernet_tx_orphans[0];
+            if (ref.cookie && ethernet_tx_orphan_count >= room) ethernet_tx_held_note(held_orphans_lost);
+            if (ref.cookie && ethernet_tx_orphan_count < room)
+                ethernet_tx_orphans[ethernet_tx_orphan_count++] = ref.cookie;
+        }
+        t.ring.pop();
+    }
+    t.ring.clear();
+}
+
+void Hca::ethernet_tx_orphans_free() {
+    while (ethernet_tx_orphan_count) {
+        void *cookie = ethernet_tx_orphans[--ethernet_tx_orphan_count];
+        if (ethernet_tx_held_release) ethernet_tx_held_release(cookie);
+    }
+}
+
+void Hca::ethernet_tx_drop_held(TxQueue &t) {
+    for (unsigned at = 0; at <= TxQueue::posted_mask; ++at) {
+        void *&cookie = t.held[at];
+        if (!cookie) continue;
+        if (ethernet_tx_held_release) ethernet_tx_held_release(cookie);
+        __atomic_fetch_sub(&ethernet_tx_held_now, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&ethernet_tx_held_of[t.held_generation[at] & 3], int64_t(1), __ATOMIC_SEQ_CST);
+        ethernet_tx_held_note(held_destroyed);
+        cookie = nullptr;
+    }
+}
+
+bool Hca::ethernet_ip_tx_post_gather_lane(EthernetQueues &q, unsigned index, uint16_t bytes,
+                                          const cx5::EthernetTxMetadata &metadata, const uint8_t *headers,
+                                          uint16_t headers_bytes, const cx5::EthernetTxPiece *pieces, unsigned count,
+                                          void *cookie, int held_generation) {
+    if (index >= q.tx_count || !cookie || !q.tx_direct_key || !ethernet_tx_held_release) return false;
+    TxQueue &t = q.tx_at(index);
+    if (q.mode != EthernetQueues::Mode::ip || !t.live || t.fault) return false;
+    if (!bytes || t.posted_head - t.posted_tail >= EthernetQueues::tx_slots) return false;
+    uint16_t blocks = 0, header = 0;
+    uint32_t payload = 0;
+    // Refused before anything is written: the caller sends it by the copy.
+    if (!cx5::ethernet_lso_gather_shape(metadata, headers, headers_bytes, bytes, count, blocks, header, payload))
+        return false;
+    uint16_t start = uint16_t(t.producer & (TxQueue::sq_blocks - 1));
+    uint16_t pad = 0;
+    if (uint32_t(start) + blocks > TxQueue::sq_blocks) {
+        pad = uint16_t(TxQueue::sq_blocks - start);
+        if (!ethernet_sq_nop(q, index, pad)) return false;
+        start = 0;
+    }
+    const uint16_t counter = uint16_t(t.producer);
+    auto *wqe = t.sq_page.cpu + uint64_t(start) * cx5::ethernet_wqe_bytes;
+    const size_t room = size_t(TxQueue::sq_blocks - start) * cx5::ethernet_wqe_bytes;
+    uint16_t written = 0;
+    if (!cx5::encode_lso_gather(wqe, room, t.sq.id, counter, q.tx_direct_key, metadata, headers, headers_bytes, bytes,
+                                pieces, count, written) ||
+        written != blocks) {
+        // Padding may have gone out; the element itself did not. The queue
+        // is intact and the caller copies this frame.
+        if (pad) __atomic_fetch_add(&t.sq_nop_blocks, pad, __ATOMIC_RELAXED);
+        return false;
+    }
+    publish_dma();
+    t.producer += blocks;
+    cx5::write_be32(t.sq_page.cpu + TxQueue::sq_bytes + cx5::ethernet_send_doorbell_offset,
+                    uint32_t(uint16_t(t.producer)));
+    publish_dma();
+    if (!ethernet_ring_doorbell(q, index, wqe)) {
+        transport.quarantined = true;
+        ++t.errors;
+        __atomic_store_n(&t.fault, uint8_t(1), __ATOMIC_RELAXED);
+        __atomic_store_n(&t.live, uint8_t(0), __ATOMIC_RELAXED);
+        // The element is in the ring: the frame stays held with it.
+        t.held[t.posted_head & TxQueue::posted_mask] = cookie;
+        t.held_generation[t.posted_head & TxQueue::posted_mask] =
+            held_generation < 0 ? ethernet_tx_hold() : uint8_t(held_generation & 3);
+        t.posted_start[t.posted_head & TxQueue::posted_mask] = counter;
+        ++t.posted_head;
+        return true;
+    }
+    const uint32_t slot = t.slot_of(t.posted_head);
+    t.held[t.posted_head & TxQueue::posted_mask] = cookie;
+    t.held_generation[t.posted_head & TxQueue::posted_mask] =
+        held_generation < 0 ? ethernet_tx_hold() : uint8_t(held_generation & 3);
+    t.posted_start[t.posted_head & TxQueue::posted_mask] = counter;
+    ++t.posted_head;
+    __atomic_fetch_add(&t.offload_posted, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&t.gather_posted, 1, __ATOMIC_RELAXED);
+    cx5::EthernetTxMetadata request = metadata;
+    if (cx5::ethernet_tx_metadata_prepare(headers, bytes, request) && request.mss) {
+        if (payload <= request.mss) {
+            // One segment: counted with the frames marked for segmentation
+            // that needed none.
+            ++t.lso_fallback;
+        } else {
+            __atomic_fetch_add(&t.lso_posted, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&t.lso_segments, (payload + request.mss - 1) / request.mss, __ATOMIC_RELAXED);
+        }
+    }
+    if (pad) __atomic_fetch_add(&t.sq_nop_blocks, pad, __ATOMIC_RELAXED);
+    t.slot_bytes[slot] = bytes;
+    t.ip_bytes = bytes;
+    ++t.sent;
+    return true;
+}
+
 void Hca::ethernet_ip_tx_retire(EthernetQueues &q) {
-    if (q.tx_active < q.tx_count) q.tx_at(q.tx_active).ring.pop();
+    ethernet_ip_tx_retire_lane(q, q.tx_active);
+}
+
+void Hca::ethernet_ip_tx_retire_lane(EthernetQueues &q, unsigned index) {
+    if (index < q.tx_count) q.tx_at(index).ring.pop();
 }
 
 uint8_t *Hca::ethernet_ip_tx_buffer(EthernetQueues &q) {
-    if (q.tx_active >= q.tx_count) return nullptr;
-    TxQueue &t = q.tx_at(q.tx_active);
+    return ethernet_ip_tx_buffer_lane(q, q.tx_active);
+}
+
+uint8_t *Hca::ethernet_ip_tx_buffer_lane(EthernetQueues &q, unsigned index) {
+    if (index >= q.tx_count) return nullptr;
+    TxQueue &t = q.tx_at(index);
     if (!t.pool.cpu) return nullptr;
     // The DMA slot follows the posted ring, not the block position: a padding
     // NOP moves the block position without consuming a frame slot.
-    return t.pool.cpu + uint64_t(t.posted_head % EthernetQueues::tx_slots) * EthernetQueues::tx_stride;
+    // Only the queue's owner posts and takes completions, so nothing is
+    // outstanding against the old base when it moves.
+    if (ethernet_tx_slot_reuse && t.posted_head == t.posted_tail) t.slot_base = t.posted_head;
+    return t.pool.cpu + uint64_t(t.slot_of(t.posted_head)) * EthernetQueues::tx_stride;
 }
 
 uint32_t Hca::ethernet_ip_tx_credit(const EthernetQueues &q) const {
@@ -5770,6 +6313,11 @@ bool Hca::ethernet_ip_pump(EthernetQueues &q) {
     // buffer owns them until the completion retires the frame. ready() rotates
     // across live queues, so one busy flow cannot starve the rest.
     while (const uint8_t *frame = ethernet_ip_tx_ready(q, bytes)) {
+        if (q.tx_at(q.tx_active).ring.head_metadata().flags & cx5::ethernet_tx_by_reference) {
+            if (ethernet_ip_tx_post_reference_lane(q, q.tx_active, frame, bytes) < 0) return false;
+            ethernet_ip_tx_retire(q);
+            continue;
+        }
         memcpy(ethernet_ip_tx_buffer(q), frame, bytes);
         if (!ethernet_ip_tx_post(q, bytes)) return false;
         ethernet_ip_tx_retire(q);
@@ -5807,7 +6355,7 @@ bool Hca::ethernet_ip_start(EthernetQueues &q, uint16_t mtu) {
     for (unsigned worker = 1; worker < q.rx_workers; ++worker)
         q.rx_shard(worker).clear();
     for (unsigned i = 0; i < q.tx_count; ++i)
-        q.tx_at(i).ring.clear();
+        ethernet_tx_ring_drop(q.tx_at(i));
     q.ip_mtu = mtu;
     const bool managed = q.rx_poll_managed;
     q.rx_poll_managed = false;
@@ -5848,7 +6396,9 @@ bool Hca::ethernet_ip_start(EthernetQueues &q, uint16_t mtu) {
         TxQueue &t = q.tx_at(i);
         t.sent = t.completed = 0;
         t.producer = t.consumer = 0;
+        ethernet_tx_drop_held(t);
         t.posted_head = t.posted_tail = 0;
+        t.gather_posted = 0;
         t.done_packets = t.done_bytes = t.ip_bytes = 0;
         t.errors = 0;
         t.fault = false;
@@ -5856,11 +6406,15 @@ bool Hca::ethernet_ip_start(EthernetQueues &q, uint16_t mtu) {
         t.lso_segments = t.sq_nop_blocks = 0;
         for (auto &length : t.slot_bytes)
             length = 0;
+        t.busy = t.kick = 0;
         t.live = 1;
     }
     q.tx_active = 0;
     q.mode = EthernetQueues::Mode::ip;
     q.rx_live = true;
+    // Every queue has its pool: one still kept is of a size or a count no
+    // longer used.
+    ethernet_pools_trim();
     return true;
 }
 
@@ -5883,7 +6437,7 @@ bool Hca::ethernet_ip_stop(EthernetQueues &q) {
     for (unsigned index = 0; index < q.rx_count; ++index)
         q.rx[index].dropped += discarded[index];
     for (unsigned i = 0; i < q.tx_count; ++i)
-        q.tx_at(i).ring.clear();
+        ethernet_tx_ring_drop(q.tx_at(i));
     q.tx_active = 0;
     if (q.mode == EthernetQueues::Mode::ip) q.mode = EthernetQueues::Mode::off;
     return true;
@@ -5894,43 +6448,67 @@ bool Hca::ethernet_ip_stop(EthernetQueues &q) {
 bool Hca::ethernet_tx_poll(EthernetQueues &q) {
     const unsigned queues = q.tx_count;
     bool any = false;
-    for (unsigned index = 0; index < queues; ++index) {
-        TxQueue &t = q.tx_at(index);
-        if (!t.live || !t.cq.buffer.cpu) continue;
-        for (unsigned round = 0; round < 32; ++round) {
-            auto *entry = t.cq.buffer.cpu + (t.consumer & 31) * 64;
-            const uint8_t owner = static_cast<volatile uint8_t *>(static_cast<void *>(entry))[63];
-            if ((owner & 1) != ((t.consumer >> 5) & 1)) break;
-            acquire_dma();
-            cx5::EthernetCompletion completion;
-            if (!cx5::decode_ethernet_cqe(entry, t.consumer, 5, completion)) {
-                ++t.errors;
-                __atomic_store_n(&t.fault, uint8_t(1), __ATOMIC_RELAXED);
-                __atomic_store_n(&t.live, uint8_t(0), __ATOMIC_RELAXED);
-                break;
-            }
-            any = true;
-            // A completion reports the start block of its WQE, which a NOP
-            // pad can make different from the completion's own count.
-            const bool counter_ok = completion.wqe_counter == t.posted_start[t.posted_tail & 15];
-            if (t.posted_head == t.posted_tail || completion.error || completion.receive || !counter_ok) {
-                ++t.errors;
-                __atomic_store_n(&t.fault, uint8_t(1), __ATOMIC_RELAXED);
-                __atomic_store_n(&t.live, uint8_t(0), __ATOMIC_RELAXED);
-                break;
-            }
-            ++t.completed;
-            if (q.mode == EthernetQueues::Mode::ip) {
-                ++t.done_packets;
-                const uint32_t slot = t.posted_tail % EthernetQueues::tx_slots;
-                t.done_bytes += t.slot_bytes[slot];
-                t.slot_bytes[slot] = 0;
-            }
-            ++t.consumer;
-            ++t.posted_tail;
-            cx5::write_be32(t.cq.buffer.cpu + t.cq.dbr_offset, t.consumer & 0xffffff);
-            publish_dma();
+    for (unsigned index = 0; index < queues; ++index)
+        any = ethernet_tx_poll_lane(q, index) || any;
+    return any;
+}
+
+bool Hca::ethernet_tx_poll_lane(EthernetQueues &q, unsigned index, uint32_t *completed, void **freed,
+                                unsigned *freed_count) {
+    if (completed) *completed = 0;
+    if (freed_count) *freed_count = 0;
+    if (index >= q.tx_count) return false;
+    TxQueue &t = q.tx_at(index);
+    if (!t.live || !t.cq.buffer.cpu) return false;
+    bool any = false;
+    for (unsigned round = 0; round < 32; ++round) {
+        auto *entry = t.cq.buffer.cpu + (t.consumer & ((1u << TxQueue::cq_log) - 1)) * 64;
+        const uint8_t owner = static_cast<volatile uint8_t *>(static_cast<void *>(entry))[63];
+        if ((owner & 1) != ((t.consumer >> TxQueue::cq_log) & 1)) break;
+        acquire_dma();
+        cx5::EthernetCompletion completion;
+        if (!cx5::decode_ethernet_cqe(entry, t.consumer, TxQueue::cq_log, completion)) {
+            ++t.errors;
+            __atomic_store_n(&t.fault, uint8_t(1), __ATOMIC_RELAXED);
+            __atomic_store_n(&t.live, uint8_t(0), __ATOMIC_RELAXED);
+            break;
         }
+        any = true;
+        // A completion reports the start block of its WQE, which a NOP
+        // pad can make different from the completion's own count.
+        const bool counter_ok = completion.wqe_counter == t.posted_start[t.posted_tail & TxQueue::posted_mask];
+        if (t.posted_head == t.posted_tail || completion.error || completion.receive || !counter_ok) {
+            ++t.errors;
+            __atomic_store_n(&t.fault, uint8_t(1), __ATOMIC_RELAXED);
+            __atomic_store_n(&t.live, uint8_t(0), __ATOMIC_RELAXED);
+            break;
+        }
+        ++t.completed;
+        if (completed) ++*completed;
+        if (q.mode == EthernetQueues::Mode::ip) {
+            // One writer, the queue's owner; the confirmed totals are also
+            // read by the counter snapshot, which does not own the queue.
+            const uint32_t slot = t.slot_of(t.posted_tail);
+            __atomic_store_n(&t.done_packets, t.done_packets + 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&t.done_bytes, t.done_bytes + t.slot_bytes[slot], __ATOMIC_RELAXED);
+            t.slot_bytes[slot] = 0;
+        }
+        if (void *&cookie = t.held[t.posted_tail & TxQueue::posted_mask]) {
+            // One pass takes at most TxQueue::slots completions.
+            if (freed && freed_count && *freed_count < TxQueue::slots)
+                freed[(*freed_count)++] = cookie;
+            else if (ethernet_tx_held_release)
+                ethernet_tx_held_release(cookie);
+            cookie = nullptr;
+            ethernet_tx_held_note(held_done);
+            __atomic_fetch_sub(&ethernet_tx_held_now, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_sub(&ethernet_tx_held_of[t.held_generation[t.posted_tail & TxQueue::posted_mask] & 3],
+                               int64_t(1), __ATOMIC_SEQ_CST);
+        }
+        __atomic_store_n(&t.consumer, t.consumer + 1, __ATOMIC_RELAXED);
+        ++t.posted_tail;
+        cx5::write_be32(t.cq.buffer.cpu + t.cq.dbr_offset, t.consumer & 0xffffff);
+        publish_dma();
     }
     return any;
 }
@@ -5948,15 +6526,52 @@ bool Hca::ethernet_tx_release(EthernetQueues &q) {
         held = held || t.mr.live || t.pool.cpu != nullptr;
     }
     for (unsigned i = 0; i < q.tx_count; ++i)
-        q.tx_at(i).ring.clear();
+        ethernet_tx_ring_drop(q.tx_at(i));
     if (!held) return true;
     if (transport.quarantined && !transport.detached()) return false;
     for (unsigned i = 0; i < q.tx_count; ++i) {
         TxQueue &t = q.tx_at(i);
         if (t.mr.live && !deregister_mr(t.mr, t.key)) return false;
-        if (t.pool.release()) return false;
+        if (ethernet_pool_put(t.pool)) return false;
     }
     return true;
+}
+
+void Hca::ethernet_pools_trim() {
+    for (Buffer &spare : ethernet_pool_spare_)
+        if (spare.memory || spare.mapping) (void)spare.release();
+}
+
+uint64_t Hca::ethernet_pools_kept() const {
+    uint64_t bytes = 0;
+    for (const Buffer &spare : ethernet_pool_spare_)
+        if (spare.cpu) bytes += spare.size;
+    return bytes;
+}
+
+// A Buffer's size is its request rounded up to 16 KiB.
+bool Hca::ethernet_pool_take(uint64_t bytes, Buffer &pool) {
+    const uint64_t size = (bytes + 16383) & ~uint64_t(16383);
+    for (Buffer &spare : ethernet_pool_spare_) {
+        if (!spare.cpu || spare.size != size) continue;
+        pool = spare;
+        spare = Buffer{};
+        ++ethernet_pool_reused;
+        return true;
+    }
+    return false;
+}
+
+IOReturn Hca::ethernet_pool_put(Buffer &pool) {
+    if (pool.cpu && ethernet_pool_keep && !transport.quarantined && !transport.detached()) {
+        for (Buffer &spare : ethernet_pool_spare_) {
+            if (spare.cpu || spare.memory || spare.mapping) continue;
+            spare = pool;
+            pool = Buffer{};
+            return kIOReturnSuccess;
+        }
+    }
+    return pool.release();
 }
 
 bool Hca::ethernet_rx_release(EthernetQueues &q) {
@@ -5971,7 +6586,7 @@ bool Hca::ethernet_rx_release(EthernetQueues &q) {
     for (unsigned i = 0; i < q.rx_count; ++i) {
         RxQueue &rx = q.rx[i];
         if (rx.mr.live && !deregister_mr(rx.mr, rx.key)) return false;
-        if (rx.pool.release()) return false;
+        if (ethernet_pool_put(rx.pool)) return false;
         rx.pool_cpu = nullptr;
         rx.pool_dma = 0;
     }
@@ -6069,7 +6684,8 @@ bool Hca::deregister_mr(HardwareObject &mr, uint32_t key) {
 // Make a completion queue of 2^log_entries entries with its buffer and
 // doorbell record. `observer`: a queue a process maps and reads itself.
 bool Hca::create_cq(HardwareCQ &cq, uint32_t eqn, uint32_t uar_page, unsigned log_entries, bool observer,
-                    bool compress) {
+                    cx5::EthernetCqeLayout layout) {
+    const bool compress = layout != cx5::EthernetCqeLayout::none;
     const uint32_t use_eqn = eqn == UINT32_MAX ? eq_.id : eqn;
     const uint32_t use_uar = uar_page == UINT32_MAX ? uar_page_index(uar_) : uar_page;
     if (cq.object.live || cq.buffer.memory || !use_eqn) return false;
@@ -6099,9 +6715,20 @@ bool Hca::create_cq(HardwareCQ &cq, uint32_t eqn, uint32_t uar_page, unsigned lo
     cq.observer = observer;
     for (unsigned i = 0; i < (1u << log_entries); ++i)
         cq.buffer.cpu[i * 64 + 63] = 0xf1;
+    // The enhanced layout tells a written slot by its validity byte, the low
+    // byte of the lap count: 0xff is no lap before the 256th, by when the
+    // poll path has rewritten the byte of every slot it passed.
+    if (layout == cx5::EthernetCqeLayout::enhanced)
+        for (unsigned i = 0; i < (1u << log_entries); ++i)
+            cq.buffer.cpu[i * 64 + 62] = 0xff;
     header(0x400);
     cx5::set_bits(input_ + 16, 64, 0x63, 5, log_entries - (cq.wide ? 1u : 0u));
     cx5::set_bits(input_ + 16, 64, 0x68, 24, use_uar);
+    // cq_period (12 bits, microseconds) and cq_max_count (16 bits).
+    if (cq_period_ || cq_count_) {
+        cx5::set_bits(input_ + 16, 64, 0x84, 12, cq_period_ & 0xfff);
+        cx5::set_bits(input_ + 16, 64, 0x90, 16, cq_count_);
+    }
     // cqe_sz 1: 128 bytes. Marking every 64th byte's owner above marked each
     // entry's, at its end.
     if (cq.wide) cx5::set_bits(input_ + 16, 64, 0x8, 3, 1);
@@ -6109,9 +6736,11 @@ bool Hca::create_cq(HardwareCQ &cq, uint32_t eqn, uint32_t uar_page, unsigned lo
     if (cq.ignore_overrun) cx5::set_bits(input_ + 16, 64, 0x0e, 1, 1);
     if (compress) {
         // cqe_comp_en, and mini_cqe_res_format 1: each mini-entry carries the
-        // packet's checksum and byte count. The layout field stays 0 (basic).
+        // packet's checksum and byte count. cqe_compression_layout is 0 for
+        // the basic layout and 1 for the enhanced one.
         cx5::set_bits(input_ + 16, 64, 0x11, 1, 1);
-        cx5::set_bits(input_ + 16, 64, 0x12, 2, 1);
+        cx5::set_bits(input_ + 16, 64, 0x12, 2, unsigned(cx5::EthernetCqeMiniFormat::checksum));
+        if (layout == cx5::EthernetCqeLayout::enhanced) cx5::set_bits(input_ + 16, 64, 0x1e, 2, 1);
     }
     cx5::set_bits(input_ + 16, 64, 0xa0, 32, use_eqn);
     cx5::set_bits(input_ + 16, 64, 0x1c0, 64, cq.buffer.dma + dbr);
@@ -6409,6 +7038,7 @@ bool Hca::create_qp(HardwareQP &qp, uint32_t pd, HardwareCQ &send, HardwareCQ &r
     const uint32_t pages = layout.dbr_offset / 4096;
     header(0x500);
     auto *q = input_ + 24;
+    if (qp_ts_format_) cx5::set_bits(q, 232, 0x58, 2, qp_ts_format_);
     cx5::set_bits(q, 232, 0x13, 2, 3);
     cx5::set_bits(q, 232, 0x28, 24, pd);
     cx5::set_bits(q, 232, 0x43, 5, 30);
@@ -6552,6 +7182,7 @@ bool Hca::create_xrc_target(HardwareQP &qp, const HardwareObject &xrcd) {
     memset(qp.buffer.cpu, 0, 4096);
     header(0x500);
     auto *q = input_ + 24;
+    if (qp_ts_format_) cx5::set_bits(q, 232, 0x58, 2, qp_ts_format_);
     cx5::set_bits(q, 232, 0x8, 8, 3);
     cx5::set_bits(q, 232, 0x13, 2, 3);
     cx5::set_bits(q, 232, 0x28, 24, xrc_pd_.id);

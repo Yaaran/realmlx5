@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Original macOS provider using Apple's exported command helpers and public
 // verbs.h. No interposition, fake device enumeration or private provider code.
 // The ABI-34 offsets below were checked against the owner's Apple binaries;
@@ -41,6 +42,7 @@ static void marker(const char *format, ...) __attribute__((format(printf, 1, 2))
 #include "../abi/cx5_srq_verbs.h"
 #include "../abi/cx5_user_completion.h"
 #include "../abi/cx5_user_post.h"
+#include "../abi/realmlx5_qp_report.h"
 #include "../abi/apple_build_ids.h"
 #include "../abi/cx5_limits.h"
 #include "../abi/cx5_context_join.h"
@@ -2189,6 +2191,15 @@ static int user_post_send(struct realmlx5_context *mc, struct realmlx5_qp *node,
         doorbell = db;
         ++posted;
         single = units == 1;
+        // What this queue pair was asked to move, where the driver reads it
+        // for `realmlx5 rdma qp`: beside the doorbell record.
+        struct realmlx5_qp_counts *counts =
+            (struct realmlx5_qp_counts *)(void *)(node->queue + node->layout.dbr_offset + REALMLX5_QP_COUNTS_OFFSET);
+        if (request.opcode == REALMLX5_WQE_READ)
+            counts->in_bytes += bytes;
+        else
+            counts->out_bytes += bytes;
+        ++counts->requests;
     }
     if (posted == 1 && single && node->blueflame) {
         // One WQE: push it through the next bank; the doorbell record was

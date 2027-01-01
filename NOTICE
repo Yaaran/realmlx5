@@ -1,0 +1,43 @@
+realmlx5
+
+realmlx5 started from the MCDMA driver by Ash Hart
+(https://github.com/ashhart/MCDMA), which is licensed under the Apache
+License, Version 2.0. See LICENSE. MCDMA's native driver was the starting
+point and gave this project the core of its RDMA support: the kernel
+extension's RDMA provider, the userspace verbs provider and their tests.
+
+This project began from MCDMA's source at its commit c07ca4e
+(https://github.com/ashhart/MCDMA). Everything since is this project's
+work, under the same license.
+
+Changes from MCDMA: the project, its kernel extension, libraries, commands,
+registry properties and source identifiers were renamed from MCDMA/mcdma to
+realmlx5, and the driver was modified and extended (Ethernet, the command
+channel, on-demand paging, link aggregation and the rest of what
+docs/architecture.md describes).
+
+On 2026-12-22 the software from MCDMA that only uses RDMA through standard
+verbs (the link daemon, the fabric library and the command-line tool) was
+moved out of this repository into a separate one named mcdma2. This
+repository keeps the kernel driver, its verbs provider, and their tools and
+tests.
+
+Records in docs/ dated before 2026-12-22 were made with drivers and tools
+that carried the MCDMA names. Their identifiers were renamed with the rest of
+the tree; links to MCDMA's issues and pull requests were left as they were.
+
+On 2026-12-27 two libraries that had been kept in repositories of their own
+were brought in, so that one package installs everything a program needs:
+
+lib/devx  The DevX library for a realmlx5 port, written for this project
+          (realmlx5-devx at its commit d81fd63). BSD 3-Clause License:
+          lib/devx/LICENSE, lib/devx/NOTICE.
+lib/dr    rdma-core 66.0's mlx5 software steering engine with a layer that
+          backs it with lib/devx (realmlx5-dr at its commit 37162aa). The
+          engine is rdma-core's, Copyright its authors (Mellanox
+          Technologies and others; every file keeps its notice), dual
+          licensed and used here under the OpenIB.org BSD (MIT variant)
+          license: lib/dr/licenses/COPYING.BSD_MIT. ccan files are MIT and
+          CC0. See lib/dr/PROVENANCE.
+
+Those directories keep their licenses; the Apache License covers the rest.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Original hardware acceptance test for the candidate's read-only CQ mapping.
  * No QPs or data transfers: validates real VM permissions and retained storage. */
 #include <infiniband/verbs.h>

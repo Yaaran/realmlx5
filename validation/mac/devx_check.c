@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // Checks a process's own firmware command channel on a realmlx5 port
 // (driver/abi/realmlx5_devx.h). Run as root or from an administrator account: devx-check en15
 //

@@ -104,8 +104,9 @@ not in this repository.
   is that counter masked to 64. A work element never crosses the end of the
   ring; a NOP (opcode `0x00`, DS=1) fills each remaining tail block and carries
   the counter with it.
-- The DMA pool is eight 64 KiB slots (512 KiB, 128 page-list entries) so a
-  superpacket fits one slot. Segmentation, fallback, refusals, segments and
+- The DMA pool is 32 slots of 64 KiB (2 MiB, 512 page-list entries) so a
+  superpacket fits one slot; the ring is 256 blocks over four pages and the
+  completion queue 64 entries. It was eight slots, 64 blocks and 32 entries. Segmentation, fallback, refusals, segments and
   padding blocks are counted; counters advance only after the doorbell.
 - [TX pressure counters](ethernet-queue-scaling.md#transmit-pressure)
   separate staging refusals, DMA saturation and lock contention. The Stage 3
@@ -784,18 +785,57 @@ address callback occurred.
 
 The driver creates the deep software-LRO receive CQs with completion
 compression when
-the device reports the capability. The CQ context sets `cqe_comp_en` and
-checksum mini-entries in the basic layout. The device then writes one title
+the device reports the capability (`cqe_compression`, whatever the card's
+generation). The CQ context sets `cqe_comp_en` and
+checksum mini-entries. Transmit CQs, RDMA CQs and the shallow receive CQs are
+not compressed.
+
+There are two layouts. In the basic layout the device writes one title
 completion carrying a packet count, followed by arrays of eight 8-byte
 mini-entries; the poll path expands each block back into per-packet
 completions, across poll passes and the ring end, and leaves every consumed
-slot unowned for the next lap. A count below two, a count above the receives
-outstanding, or a title on a CQ that did not ask for compression faults the
-queue. Transmit CQs, RDMA CQs and the shallow receive CQs are not compressed.
+slot unowned for the next lap. In the enhanced layout, which a device offers
+by reporting `enhanced_cqe_compression`, there is no title slot: the last
+ordinary completion is the title of the array that follows it, an array holds
+one to seven mini-entries with its count in the opcode bits, and a slot is
+written when its validity byte equals the low byte of the lap count, not by
+its owner bit. The poll path gives every slot an array covers that lap's
+validity byte, so a slot the device keeps skipping cannot be 256 laps stale
+and be taken for written. A count the layout cannot hold, a count above the
+receives outstanding, an array with no title before it, or a title on a CQ
+that did not ask for compression faults the queue.
 
-Registry: `RealMLX5EthCqeCompress`, the device's `RealMLX5EthCqeCompressTimeout`
-and `RealMLX5EthCqeCompressMax`, and the counters `RealMLX5EthRxCqeBlocks`,
-`RealMLX5EthRxCqeBlockPackets` and `RealMLX5EthRxCqeBlocksRefused`.
+`RealMLX5EthCqeCompression` chooses, and is read when the queues are next
+created (the interface down and up; Linux also rebuilds its queues for this
+setting and does not change a live CQ):
+
+| Value | CQs are created |
+|---|---|
+| 0 | uncompressed |
+| 1 | with the layout Linux would choose: enhanced where the device reports it, otherwise basic |
+| 2 (at start) | with the basic layout |
+
+```sh
+sudo realmlx5 set --interface enN RealMLX5EthCqeCompression 1
+sudo ifconfig enN down && sudo ifconfig enN up
+```
+
+A completion in a block has the title's checksum verdict, header types, VLAN
+and merge fields, and its own byte count and receive counter, which is all
+the receive path and the software merge read. The driver never reads the
+receive hash from a completion; with checksum mini-entries only the title's
+own packet would have one.
+
+Registry: `RealMLX5EthCqeCompression` (the request),
+`RealMLX5EthCqeCompressionCap` (bit 0 the device compresses, bit 1 it has the
+enhanced layout), `RealMLX5EthCqeCompressionActive` (0 none, 1 basic, 2
+enhanced), `RealMLX5EthCqeCompress`, the device's `RealMLX5EthCqeCompressTimeout`
+and `RealMLX5EthCqeCompressMax`, and the counters `RealMLX5EthRxCqeBlocks`
+(titles or arrays), `RealMLX5EthRxCqeBlockPackets` (completions expanded from
+them) and `RealMLX5EthRxCqeBlocksRefused`.
+
+The enhanced layout and the values 0 and 1 have run against the simulated
+card only. The basic layout has the hardware run below, on the ConnectX-5 Ex.
 
 One hardware run, 2026-12-22, macOS build `26C91`, one port, 8 flows for
 5 seconds, medians of three against the same source without the switch:

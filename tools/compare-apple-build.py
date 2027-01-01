@@ -1,4 +1,5 @@
 #!/usr/bin/env python3 -I
+# SPDX-License-Identifier: Apache-2.0
 """Compare the Apple interfaces realmlx5 depends on between two macOS builds.
 
 Reads two kernelcaches (a local IMG4 file, or a Restore IPSW URL from which only the

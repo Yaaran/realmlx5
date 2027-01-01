@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Make the enabled, ad-hoc signed copy of the kernel extension that the
 # install script and the package builder take: local/install/RealMLX5CX5Native.kext.
 # The build's own bundle is left disabled and untouched. Installs nothing.
@@ -15,6 +16,13 @@ cd "$(dirname "$0")/.."
 [ "$#" -gt 0 ] || set -- RealMLX5LabEnabled=true RealMLX5UserQueues=true RealMLX5UserBlueFlame=true
 source_kext=$build/RealMLX5CX5Native.kext
 [ -f "$source_kext/Contents/MacOS/RealMLX5CX5Native" ] || { printf 'No kernel extension in %s; build first.\n' "$build" >&2; exit 1; }
+# Every kernel symbol the extension imports must be exported by a library it
+# declares, or macOS refuses it before asking for approval. Checked against
+# an installed kernel development kit; without one the check is skipped.
+status=0
+/usr/bin/python3 tools/kpicheck.py "$source_kext" || status=$?
+[ "$status" -ne 1 ] || { printf 'The kernel extension imports symbols macOS does not export; not making a candidate.\n' >&2; exit 1; }
+[ "$status" -eq 0 ] || printf 'The import check could not be made (no kernel development kit?); continuing.\n' >&2
 [ -f "$build/librealmlx5-rdmav34.so" ] || { printf 'No provider in %s; build first.\n' "$build" >&2; exit 1; }
 kext=local/install/RealMLX5CX5Native.kext
 /bin/mkdir -p local/install
@@ -36,6 +44,10 @@ for setting in "$@"; do
   /usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:RealMLX5CX5Native:$name" "$plist" >/dev/null 2>&1 ||
     { printf 'The personality has no key %s\n' "$name" >&2; exit 2; }
   /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:RealMLX5CX5Native:$name $value" "$plist"
+  # The SR-IOV build's second personality has the same settings.
+  if /usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:RealMLX5CX5NativeVF:$name" "$plist" >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:RealMLX5CX5NativeVF:$name $value" "$plist"
+  fi
   settings="$settings${settings:+, }\"$name\": \"$value\""
 done
 # Ad-hoc unless REALMLX5_SIGN_IDENTITY names a Developer ID Application

@@ -26,7 +26,9 @@ struct fake {
     int plain_rules_only;
     uint32_t last_counter_offset, tx_queue, tx_table, tx_rules;
     int pause_each, no_discards, no_module, module_calls, steering, steering_refused;
-    unsigned icm_pieces;
+    unsigned icm_pieces, icm_pattern, icm_kind, icm_log;
+    /* Called with every command that was not given a status: a test's own answer. */
+    void (*answer)(const void *in, size_t inlen, void *out, size_t outlen);
     uint32_t icm_key_memory, icm_key_domain;
     struct {
         int used;

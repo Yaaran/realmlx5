@@ -689,6 +689,17 @@ void s9_media_mapping() {
     expect({1u << 20, 1u << 9, 1000, 7}, cr4, 100, "agreeing operational masks");
     expect({0, 1u << 9, 1000, 7}, cr4, 100, "extended mode with direct attach");
     expect({0, 1u << 9, 1000, 0}, 0, 100, "extended mode alone cannot identify copper");
+    // The modes of later cards, with and without the data rate field.
+    expect({0, 1u << 8, 0, 7}, fdx | IFM_50G_CP, 50, "50G over one lane, no data rate");
+    expect({0, 1u << 10, 0, 7}, fdx | IFM_100G_CP2, 100, "100G over two lanes");
+    expect({0, 1u << 11, 1000, 7}, fdx | IFM_100G_CR_PAM4, 100, "100G over one lane");
+    expect({0, 1u << 12, 0, 7}, fdx | IFM_200G_CR4_PAM4, 200, "200G over four lanes, no data rate");
+    expect({0, 1u << 13, 2000, 7}, 0, 200, "200G over two lanes: speed only");
+    expect({0, 1u << 16, 0, 7}, 0, 400, "400G over four lanes, no data rate");
+    expect({0, 1u << 15, 4000, 6}, 0, 400, "400G over eight lanes on fibre");
+    expect({0, 1u << 12, 1000, 7}, 0, 0, "200G mode contradicted by the data rate");
+    expect({0, 1u << 22, 0, 7}, 0, 0, "unknown extended mode, no data rate");
+    expect({0, 1u << 22, 8000, 7}, 0, 800, "unknown extended mode: the data rate alone");
     expect({1u << 21, 0, 1000, 6}, fdx | IFM_100G_SR4, 100, "fibre SR4");
     expect({1u << 22, 0, 1000, 1}, fdx | IFM_100G_KR4, 100, "backplane KR4");
     expect({1u << 21, 1u << 9, 1000, 7}, 0, 100, "direct attach conflicts with SR4");
@@ -715,19 +726,19 @@ void s9_media_mapping() {
     expect({3u << 20, 0, 1000, 7}, cr4, 100, "CR4 and SR4 on direct attach");
     expect({0, 3u << 8, 1000, 7}, cr4, 100, "ambiguous extended mask: rate and direct attach");
     expect({0, 3u << 8, 1000, 7, true}, cr4 | IFM_FLOW, 100, "fallback keeps known pause");
-    expect({0, 1u << 10, 1000, 7}, cr4, 100, "unknown extended mode: rate and direct attach");
+    expect({0, 1u << 22, 1000, 7}, cr4, 100, "unknown extended mode: rate and direct attach");
     expect({1u << 9, 0, 1000, 7}, cr4, 100, "unknown legacy mode: rate and direct attach");
     expect({0, 0, 1000, 7}, cr4, 100, "no operational mask: rate and direct attach");
     expect({0, 0, 400, 7}, fdx | IFM_40G_CR4, 40, "rate fallback at 40G copper");
     expect({3u << 20, 0, 1000, 6}, fdx | IFM_100G_SR4, 100, "CR4 and SR4 on fibre");
     expect({(1u << 20) | (1u << 9), 0, 1000, 6}, 0, 100, "a known and an unknown mode on fibre: speed only");
-    expect({0, 1u << 10, 1000, 0}, 0, 100, "unknown mode and connector: speed only");
+    expect({0, 1u << 22, 1000, 0}, 0, 100, "unknown mode and connector: speed only");
     expect({0, 0, 2000, 7}, 0, 200, "a rate with no Darwin copper medium: speed only");
     expect({3u << 20, 0, 0, 7}, cr4, 100, "CR4 and SR4 on direct attach without a data rate");
-    expect({0, 1u << 10, 0, 7}, 0, 0, "unknown mode without a data rate");
+    expect({0, 1u << 22, 0, 7}, 0, 0, "unknown mode without a data rate");
     expect({0, 0, 1005, 7}, 0, 0, "a fractional data rate is not a link speed");
-    expect({1u << 20, 1u << 10, 1000, 7}, cr4, 100, "unknown extended mode beside a known legacy mode");
-    expect({1u << 20, 1u << 10, 0, 7}, 0, 0, "unknown extended mode without a data rate");
+    expect({1u << 20, 1u << 22, 1000, 7}, cr4, 100, "unknown extended mode beside a known legacy mode");
+    expect({1u << 20, 1u << 22, 0, 7}, 0, 0, "unknown extended mode without a data rate");
     expect({0, 0, 0, 7, true}, 0, 0, "pause and cable alone do not identify a link");
 }
 

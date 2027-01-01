@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Original project implementation; hardware references are in PROVENANCE.md.
 #pragma once
 #include <stddef.h>

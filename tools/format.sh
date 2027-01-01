@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
 # Format the project's own C and C++ with .clang-format, or with --check
 # report the files that are not formatted and change nothing.
 # The clang-format used is Xcode's, so everyone gets the same result.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Verbs that Apple's librdma exports and its <infiniband/verbs.h> does not
  * declare, with the types they take. The layouts and numbers are rdma-core's,
  * which Apple's library follows. With realmlx5 they do what they do on Linux:

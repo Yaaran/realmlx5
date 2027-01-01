@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "apple_registration.hpp"
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>

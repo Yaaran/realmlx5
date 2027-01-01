@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // RegisteredMemory (declared in registered_memory.hpp): one memory region's
 // pages and its key on the card, pinned whole or, for a paged region, mapped
 // and unmapped a chunk at a time.

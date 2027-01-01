@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 // realmlx5 bond: make or remove a link aggregate in the system's network configuration, as System Settings does.
 // macOS refuses a bond member that has a network service (kSCStatusKeyExists) and networksetup cannot remove a
 // port's last service, so `networksetup -createBond` leaves a bond without members. This removes the members'

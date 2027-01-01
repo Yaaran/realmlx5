@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // The public Kernel.framework SDK strips the KERNEL_PRIVATE branch of
 // mach/vm_types.h, even in SDK 27: vm_map_t becomes ipc_port*. The installed

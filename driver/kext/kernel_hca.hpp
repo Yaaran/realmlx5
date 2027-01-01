@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // KernelHca: the driver's model of one PCI function of the card. It issues
 // firmware commands through a Transport and makes the hardware objects the
 // RDMA provider and the Ethernet service are built from: memory keys, queues,
@@ -109,6 +110,12 @@ struct HardwareQP {
     size_t record_bytes = 0;
     void *client_context = nullptr;
     HardwareQP *next = nullptr;
+    // Who made it (0 and no name: the kernel) and what its owner has asked
+    // it to move through the kernel, for `realmlx5 rdma qp`. A queue pair
+    // its owner posts to keeps the counts in its own pages instead.
+    int32_t owner_pid = 0;
+    char owner_name[16] = {};
+    uint64_t moved_out = 0, moved_in = 0, moved_requests = 0;
     // Created on a context-owned UAR: userspace writes its own WQEs and
     // doorbells, the kernel refuses to post, and completions carry only the
     // hardware WQE counter as their identity.
@@ -277,6 +284,10 @@ public:
     // negative for pages asked back.
     static constexpr unsigned page_event_count = 8;
     int32_t page_events[page_event_count]{};
+    // With each: the function it was for, and whether pages asked for were
+    // given (a physical function also gives its virtual functions theirs).
+    uint16_t page_event_functions[page_event_count]{};
+    bool page_event_given[page_event_count]{};
     uint32_t page_event_total = 0;
     uint8_t *control_events() { return eq_buffer_.cpu; }
     uint8_t *completion_event_entries() { return comp_eq_buffer_.cpu; }
@@ -338,6 +349,12 @@ public:
     bool read_clock(uint64_t &ticks);
     static constexpr unsigned port_counter_count = 19;
     bool read_port_counters(uint64_t counters[port_counter_count]);
+    // A virtual function's own port in the card's switch, what
+    // read_port_counters gives on one: packets and bytes each way, Ethernet's
+    // and RDMA's together, and RDMA's alone (received packets and bytes,
+    // then sent). `vport_counters_read` says they were read.
+    uint64_t vport_rdma[4] = {};
+    bool vport_counters_read = false;
     // The interface counters (PPCNT group 1, RFC 2863), in the register's
     // order: among them the frames the port received and discarded for
     // want of room, which no other counter shows.
@@ -432,6 +449,9 @@ public:
         // the session timer and block size it reports for that.
         bool cqe_compression = false;
         unsigned cqe_compression_timeout = 0, cqe_compression_max_num = 0;
+        // The layout with no title slot, the stride index in a mini-entry,
+        // and compression of 128-byte completions. Only the first is used.
+        bool cqe_compression_enhanced = false, cqe_mini_stride_index = false, cqe_compression_128 = false;
     };
     bool query_ethernet_caps(EthernetCaps &caps);
     // Read-only: one 4096-byte capability block as firmware reports it now.
@@ -472,11 +492,15 @@ public:
     bool user_context_steer(UserContext &context);
     // Steering memory: the device's own memory in which a process with the
     // capability above writes the entries of the tables it owns. There are
-    // two kinds, for entries (0) and for header rewriting (1), each a range
-    // of device addresses handed out in blocks. Where a piece lies is the
-    // kernel's to choose, as on Linux, so that no two owners get the same;
-    // the map of what is taken is the caller's storage, one bit a block.
-    static constexpr unsigned icm_kinds = 2;
+    // three kinds, for entries (0), for header rewriting (1) and for the
+    // patterns of header rewriting (2: a card with steering format 1 or
+    // later, ConnectX-6 Dx on; one without reports no such memory and has
+    // none here), each a range of device addresses handed out in blocks.
+    // Where a piece lies is the kernel's to choose, as on Linux, so that no
+    // two owners get the same; the map of what is taken is the caller's
+    // storage, one bit a block, in whole 64-bit words.
+    static constexpr unsigned icm_kinds = 3;
+    static constexpr size_t icm_map_bytes(uint32_t blocks) { return size_t((uint64_t(blocks) + 63) / 64 * 8); }
     bool icm_query(uint64_t start[icm_kinds], uint32_t blocks[icm_kinds]);
     bool icm_attach(unsigned kind, uint64_t start, uint32_t blocks, uint64_t *bits);
     bool icm_ready(unsigned kind) const { return kind < icm_kinds && icm_[kind].bits; }
@@ -651,19 +675,48 @@ public:
         HardwareObject sq{}, mr{};
         HardwareCQ cq{};
         Buffer sq_page{}, pool{};
-        uint64_t pages[128]{};
-        // Eight 64 KiB slots share one MKey so several frames can be
-        // outstanding at once; a segmented send may carry a 64 KiB frame.
-        static constexpr uint32_t slots = 8, stride = 65536;
+        // 64 KiB slots share one MKey so that many frames can be outstanding
+        // at once; a segmented send may carry a 64 KiB frame. With sends of
+        // a few segments each, eight slots were some 60 kB in flight for a
+        // queue, and the queue refused frames at speed.
+        static constexpr uint32_t slots = 32, stride = 65536;
+        uint64_t pages[slots * stride / 4096]{};
         uint16_t slot_bytes[slots]{};
         uint32_t key = 0, producer = 0, consumer = 0;
-        uint16_t posted_start[16]{};
+        // The ring of 64-byte blocks: room for every slot's largest send
+        // (a segmented one takes a few blocks) and the padding at the wrap.
+        static constexpr unsigned sq_log = 9, sq_blocks = 1u << sq_log;
+        static constexpr unsigned sq_bytes = sq_blocks * 64, sq_pages = sq_bytes / 4096;
+        // One completion per send; twice the slots.
+        static constexpr unsigned cq_log = 6;
+        static constexpr uint32_t posted_mask = 63;
+        uint16_t posted_start[posted_mask + 1]{};
         uint32_t posted_head = 0, posted_tail = 0;
+        // What a posted send holds for the card to read, when its payload
+        // was not copied: released when the send completes, or when the
+        // send queue is gone and the card can no longer read it.
+        void *held[posted_mask + 1]{};
+        uint8_t held_generation[posted_mask + 1]{};
+        uint32_t gather_posted = 0;
+        // Which 64 KiB slot a posted frame uses. The slots follow the posted
+        // ring from slot_base, and slot_base moves up to the ring's head
+        // whenever nothing is outstanding: a queue with a frame or two in
+        // flight then writes the same slot or two again and again, which the
+        // processor still has in its cache, where going round all the slots
+        // writes 2 MiB of cold memory for every 2 MiB sent.
+        uint32_t slot_base = 0;
+        uint32_t slot_of(uint32_t posted) const { return (posted - slot_base) % slots; }
         // Achieved firmware state: 0 reset, 1 ready.
         uint8_t state = 0;
         // Read by the provider under its staging spinlock while the service
         // path writes them under the data lock, so these are atomic bytes.
         uint8_t live = 0, fault = 0;
+        // Per-queue send service (EthernetQueues::tx_lanes). `busy` is the
+        // one thread servicing this queue: taken with a compare-and-swap
+        // and never waited for. A thread that finds it taken sets `kick`,
+        // and the owner looks at the queue again after it lets go, so work
+        // that arrived during its pass is not left behind.
+        uint8_t busy = 0, kick = 0;
         uint32_t errors = 0;
         uint32_t sent = 0, completed = 0, count = 0, run = 0, sequence = 0;
         // Confirmed totals. 32 bits wrap in seconds at line rate, and a wrap
@@ -701,10 +754,26 @@ public:
         TxQueue tx[ethernet_tx_queues];
         TxQueue *tx_extra[ethernet_tx_queues_max - ethernet_tx_queues]{};
         unsigned rx_count = 0, tx_count = 0;
+        // Where the last buffer-pool start stopped (see ethernet_rx_open and
+        // ethernet_tx_open): the stage, the queue and the answer. Written as
+        // each pool begins, so a failure leaves its own stage here.
+        uint32_t open_stage = 0, open_index = 0, open_result = 0;
+        bool open_failed(uint32_t stage, unsigned index, uint32_t result) {
+            open_stage = stage;
+            open_index = index;
+            open_result = result;
+            return false;
+        }
         bool tss = false;
         // Transmit queue of the frame the provider is between ready() and
         // post() for. The provider holds the staging lock across the pair.
         unsigned tx_active = 0;
+        // Each send queue is serviced on its own (TxQueue::busy) and several
+        // threads service different queues at once: nothing in the send path
+        // may then use tx_active or tx_rr, and arming a send completion queue
+        // leaves its consumer record to the queue's owner. Set by the
+        // provider before the engine is admitted, constant while it is.
+        bool tx_lanes = false;
         // Round-robin starts for ready() and RX polling. Scanning from zero
         // would starve the later queues whenever an earlier one always has a
         // frame staged.
@@ -720,6 +789,10 @@ public:
                    (index < ethernet_tx_queues_max && tx_extra[index - ethernet_tx_queues]);
         }
         HardwareObject pd{}, td{}, tis{};
+        // The key a send reads the stack's own buffers through: device
+        // addresses as they are. 0 when the card refused it.
+        HardwareObject tx_direct{};
+        uint32_t tx_direct_key = 0;
         // `tir` is the forwarding destination for unfragmented IPv4 TCP and
         // is indirect when RSS is active; `tir_fallback` is the direct
         // one-queue destination for everything the L4 rules do not match. With
@@ -754,6 +827,7 @@ public:
         bool lro_experimental = false;
         cx5::EthernetLroFlow lro_flow{};
         HardwareObject tir_merge{};
+        HardwareObject q_counter{};
         // Poll-local software LRO: general mode with no hardware merge fields
         // on any TIR. Eligible ordinary frames from one RQ are coalesced in
         // one poll pass, so PSH boundaries can be preserved by construction.
@@ -764,6 +838,11 @@ public:
         // capability; the session timer and block size are what it reported.
         bool cqe_compress = false;
         uint16_t cqe_compress_timeout = 0, cqe_compress_max = 0;
+        // The layout those CQs were created with, and what the device
+        // reported when they were: compression at all, and the enhanced
+        // layout.
+        cx5::EthernetCqeLayout cqe_layout = cx5::EthernetCqeLayout::none;
+        bool cqe_cap = false, cqe_cap_enhanced = false;
         // The software-LRO set's TIRs also carry the merge fields: the
         // device coalesces eligible IPv4 TCP first and the poll path accepts
         // its aggregates beside its own. Changed while the set runs
@@ -782,12 +861,35 @@ public:
         // receive queue 0; queue 1 reports receive queue 1 when a second
         // MSI-X vector is available. Without a vector an EQ is created
         // unarmed and that part of the path stays polled.
-        static constexpr unsigned ethernet_eq_count = 2;
+        // Beyond those two, one event queue for each receive worker after
+        // the first when the workers are channels: each on a vector of its
+        // own, reporting only that worker's receive completion queues.
+        static constexpr unsigned ethernet_eq_shared = 2;
+        static constexpr unsigned ethernet_eq_count = ethernet_eq_shared + ethernet_rx_workers_max - 1;
+        static constexpr unsigned channel_eq(unsigned worker) { return ethernet_eq_shared + worker - 1; }
+        // Receive workers 1..channels each have their event queue; 0: none.
+        unsigned channels = 0;
+        // The send queues' completion queues report to the channels too
+        // (send queue i to worker i modulo the workers), for a set whose
+        // send queues are serviced one by one.
+        bool channel_tx = false;
+        // With channels: no flow is steered to worker 0's receive queues or
+        // hashed to its send queues. The workloop then carries only what the
+        // card does not spread (ARP, ICMP, fragments), and the stack's work
+        // for TCP and UDP never runs on it.
+        bool spare0 = false;
+        // The send queue for a flow's hash under spare0: the queues whose
+        // index is not a multiple of rx_workers, in order.
+        static constexpr unsigned spared_queue(uint32_t hash, unsigned queues, unsigned workers) {
+            const unsigned usable = queues - (queues + workers - 1) / workers;
+            const unsigned k = usable ? hash % usable : 0;
+            return usable ? k + k / (workers - 1) + 1 : 0;
+        }
         HardwareObject eq[ethernet_eq_count];
         Buffer eq_buffer[ethernet_eq_count];
         uint32_t eq_consumer[ethernet_eq_count]{};
         bool eq_live[ethernet_eq_count]{};
-        uint8_t eq_vector[ethernet_eq_count] = {0xff, 0xff};
+        uint8_t eq_vector[ethernet_eq_count] = {0xff, 0xff}; // read only where eq_live
         // 5 for small layouts, 6 when more than 32 CQs share two EQs.
         uint8_t eq_log = 5;
         // Distinguishes the fixed-length diagnostic verifier from ordinary
@@ -948,7 +1050,25 @@ public:
                          unsigned rx_count = 0, unsigned tx_count = 0, unsigned rx_workers = 1);
     bool ethernet_destroy(EthernetQueues &queues);
     bool ethernet_lro_merge(EthernetQueues &queues, bool on);
+    bool ethernet_out_of_buffer(EthernetQueues &queues, uint32_t &dropped);
     bool ethernet_eq_create(EthernetQueues &queues, unsigned index, uint8_t vector);
+    // Called for each buffer a receive ring was given for a slot
+    // (EthernetRxRing::set_storage) when the ring is freed. The buffers are
+    // their owner's; nothing is called when this is null.
+    static void (*rx_storage_release)(uint8_t *buffer);
+    // Vectors the next queue set may give to channels, the first of them
+    // being ethernet_channel_vector_base. A set takes all it needs (one per
+    // receive worker after the first) or none.
+    unsigned ethernet_channel_vectors = 0;
+    // With channels, give them the send completion queues as well.
+    bool ethernet_channel_tx = false;
+    // Asked for the next queue set: see EthernetQueues::spare0.
+    bool ethernet_spare0 = false;
+    uint8_t ethernet_channel_vector_base = 3;
+    // A channel's own work, on its own thread: take its event queue's
+    // events, and ask for the next interrupt on its completion queues.
+    unsigned ethernet_channel_drain(EthernetQueues &queues, unsigned worker);
+    bool ethernet_channel_arm(EthernetQueues &queues, unsigned worker);
     bool ethernet_eq_destroy(EthernetQueues &queues, unsigned index);
     // Ethernet MSI-X plumbing: one event queue for both CQs, in-order EQE
     // drain, and CQ re-arm (consumer record, arm record, arm doorbell, then
@@ -1132,6 +1252,25 @@ public:
     bool ethernet_rx_poll(EthernetQueues &queues, uint32_t run, uint32_t sequence, uint16_t bytes);
     bool ethernet_rx_stop(EthernetQueues &queues);
     bool ethernet_rx_release(EthernetQueues &queues);
+    // Packet pools kept when their queues go, for the queues made next: at
+    // an MTU change, and while the interface is down. Their size does not
+    // depend on the MTU, so the next queues take them back and neither a
+    // new set nor a restoration of the old has to find the memory again:
+    // with no IOMMU a 32 MiB pool must be contiguous, and a failed
+    // allocation there left a port with no queues (ConnectX-7 in a virtual
+    // machine, 2026-12-28). The memory stays in use while the interface is
+    // down (ethernet_pools_kept). Once queues are running, at sleep and at
+    // stop, what is still kept is released; a quarantined or removed card
+    // keeps none. Off unless the owner of the queues turns it on, which the
+    // driver does once at start.
+    bool ethernet_pool_keep = false;
+    void ethernet_pools_trim();
+    uint64_t ethernet_pools_kept() const;
+    bool ethernet_pool_take(uint64_t bytes, Buffer &pool);
+    IOReturn ethernet_pool_put(Buffer &pool);
+    static constexpr unsigned ethernet_pool_spares = 80;
+    Buffer ethernet_pool_spare_[ethernet_pool_spares]{};
+    uint32_t ethernet_pool_reused = 0;
     // G4a: ordinary Ethernet service. `ethernet_ip_start` allocates the same
     // RX pool and TX buffer as the diagnostics but keeps its own mode and
     // counters; `ethernet_ip_stop` stops polling without freeing DMA.
@@ -1159,9 +1298,31 @@ public:
     // Free transmit slots; zero means the DMA pipeline is full.
     uint32_t ethernet_ip_tx_credit(const EthernetQueues &queues) const;
     void ethernet_ip_tx_retire(EthernetQueues &queues);
+    // The same primitives for one named send queue, touching nothing that
+    // another queue's caller uses. The caller owns the queue: the provider's
+    // data lock in the original model, TxQueue::busy with tx_lanes.
+    // With `freed`, what the completed sends held is handed back for the
+    // caller to release once it has let go of the queue (room for
+    // TxQueue::slots); without, it is released here.
+    bool ethernet_tx_poll_lane(EthernetQueues &queues, unsigned index, uint32_t *completed = nullptr,
+                               void **freed = nullptr, unsigned *freed_count = nullptr);
+    const uint8_t *ethernet_ip_tx_ready_lane(EthernetQueues &queues, unsigned index, uint16_t &bytes,
+                                             bool *dma_blocked = nullptr);
+    uint8_t *ethernet_ip_tx_buffer_lane(EthernetQueues &queues, unsigned index);
+    bool ethernet_ip_tx_post_lane(EthernetQueues &queues, unsigned index, uint16_t bytes);
+    bool ethernet_ip_tx_post_lane(EthernetQueues &queues, unsigned index, uint16_t bytes,
+                                  const cx5::EthernetTxMetadata &metadata);
+    void ethernet_ip_tx_retire_lane(EthernetQueues &queues, unsigned index);
+    // Send doorbells go through a page no RDMA post shares, so ringing one
+    // needs no lock: the condition for servicing send queues separately.
+    bool ethernet_uar_dedicated() const { return eth_uar_.live; }
     bool ethernet_ip_rx_poll(EthernetQueues &queues);
     // Worker shard poll: queues assigned by i % workers, one private ring and
     // cursor per worker. Returns any work; *consumed is the CQE delta.
+    // Whether one worker's queues have anything for a poll: a completion
+    // written, a compressed block open, a fault, or frames still staged. Reads
+    // one byte per queue; for the thread that owns the wave, between waves.
+    bool ethernet_rx_shard_pending(const EthernetQueues &queues, unsigned worker, unsigned workers) const;
     bool ethernet_ip_rx_poll_shard(EthernetQueues &queues, unsigned worker, unsigned workers,
                                    unsigned *consumed = nullptr);
     bool ethernet_ip_rx_take(EthernetQueues &queues, uint8_t *frame, size_t capacity, uint16_t &bytes,
@@ -1228,9 +1389,9 @@ public:
     }
     bool create_cq(HardwareCQ &cq, uint32_t eqn = UINT32_MAX, uint32_t uar_page = UINT32_MAX, unsigned log_entries = 5,
                    bool observer = true
-                   // Ask the device to compress this CQ's entries.
+                   // Ask the device to compress this CQ's entries, in this layout.
                    ,
-                   bool compress = false);
+                   cx5::EthernetCqeLayout compress = cx5::EthernetCqeLayout::none);
     bool destroy_cq(HardwareCQ &cq);
     // A user-posted QP passes the allocated firmware UAR ID its doorbells use;
     // the kernel's own UAR is used when the index is left unspecified.
@@ -1408,13 +1569,116 @@ public:
     uint64_t icm_live_bytes_ = 0;
     void icm_release(uint32_t where);
     // PCIe maximum payload size to raise the card's path to at start; 0 leaves it.
+    // A size the performance profile can have: that many receive queues,
+    // send queues and receive workers alike.
+    static constexpr bool ethernet_profile_size(unsigned count) { return count == 8 || count == 16; }
+    // Software receive merging joins nothing: set, before any queue exists,
+    // where the kernel cannot be told how many segments a packet holds.
+    bool ethernet_lro_no_merge = false;
+    // Completion compression on the deep software-merge receive CQs, read
+    // when the queues are created: cx5::ethernet_cqe_request_off, _device
+    // (the layout the device prefers) or _basic. The basic layout is what
+    // those CQs had before there was a choice.
+    uint8_t ethernet_cqe_request = cx5::ethernet_cqe_request_basic;
+    // Interrupt moderation of the Ethernet receive completion queues, set
+    // when they are made: the card holds an event until this many
+    // microseconds have passed or this many completions wait, whichever is
+    // first. 0 and 0: an event at the first completion, as before.
+    uint16_t ethernet_rx_cq_period = 0, ethernet_rx_cq_count = 0;
+    // The same for the send completion queues: an event after this many
+    // microseconds or completions, whichever is first. Senders take their
+    // queue's completions themselves; the event is for a queue nobody is
+    // sending on.
+    uint16_t ethernet_tx_cq_period = 0, ethernet_tx_cq_count = 0;
+    // Whether an empty send queue starts again at its first slot.
+    bool ethernet_tx_slot_reuse = true;
+    // Releases what a send held (TxQueue::held). Set once, before any send.
+    void (*ethernet_tx_held_release)(void *cookie) = nullptr;
+    int64_t ethernet_tx_held_now = 0; // sends holding a buffer of the stack's
+    // Each such send belongs to the generation current when it was posted,
+    // and the count of a generation's sends not yet finished is kept: the
+    // keeper of the send mappings starts a new generation and waits for the
+    // old one's count to reach zero before it unmaps anything (sends finish
+    // in order on one queue, not across queues, so no single count of
+    // finished sends would say that).
+    uint32_t ethernet_tx_held_generation = 0;
+    int64_t ethernet_tx_held_of[4]{};
+    uint32_t ethernet_tx_held_advance() {
+        return __atomic_fetch_add(&ethernet_tx_held_generation, 1, __ATOMIC_SEQ_CST);
+    }
+    // Count a packet as held from now (a send being staged or posted) and
+    // name its generation; and the reverse, for one that was never posted.
+    // Where holds began and ended, since start: a held count that does not
+    // return to zero is told apart by these.
+    enum HeldTrace : unsigned {
+        held_staged,       // begun: a send staged by reference
+        held_direct,       // begun: a send posted by its sender
+        held_done,         // ended: the card completed the send
+        held_destroyed,    // ended: its queue was destroyed
+        held_ring,         // ended: its staging ring was emptied
+        held_refused,      // ended: staged, then not accepted by the queue
+        held_unpublished,  // ended: counted, then never staged
+        held_orphans_lost, // a packet set aside with no room to remember it
+        held_trace_count
+    };
+    uint64_t ethernet_tx_held_trace[held_trace_count]{};
+    void ethernet_tx_held_note(HeldTrace what) {
+#if REALMLX5_DEBUG
+        __atomic_fetch_add(&ethernet_tx_held_trace[what], uint64_t(1), __ATOMIC_RELAXED);
+#else
+        (void)what;
+#endif
+    }
+    uint8_t ethernet_tx_hold(HeldTrace why = held_direct) {
+        ethernet_tx_held_note(why);
+        const uint32_t generation = __atomic_load_n(&ethernet_tx_held_generation, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&ethernet_tx_held_of[generation & 3], int64_t(1), __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&ethernet_tx_held_now, int64_t(1), __ATOMIC_RELAXED);
+        return uint8_t(generation & 3);
+    }
+    void ethernet_tx_unhold(uint8_t generation, HeldTrace why) {
+        ethernet_tx_held_note(why);
+        __atomic_fetch_sub(&ethernet_tx_held_now, int64_t(1), __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&ethernet_tx_held_of[generation & 3], int64_t(1), __ATOMIC_SEQ_CST);
+    }
+    // Post the staged reference at the head of a queue's ring. 1: posted;
+    // 0: it could not be sent and was given up (packet released), the
+    // caller retires it; -1: the queue cannot post now, it stays staged.
+    int ethernet_ip_tx_post_reference_lane(EthernetQueues &queues, unsigned index, const uint8_t *staged,
+                                           uint16_t bytes);
+    // Empty a send queue's staging ring. Packets staged by reference are
+    // set aside, not freed here (a caller may hold a spinlock), and freed
+    // by ethernet_tx_orphans_free from a path that may sleep.
+    void ethernet_tx_ring_drop(TxQueue &queue);
+    void ethernet_tx_orphans_free();
+    void *ethernet_tx_orphans[EthernetQueues::ethernet_tx_queues_max * 32]{};
+    unsigned ethernet_tx_orphan_count = 0;
+    bool ethernet_tx_held_drained(uint32_t generation) const {
+        return __atomic_load_n(&ethernet_tx_held_of[generation & 3], __ATOMIC_SEQ_CST) == 0;
+    }
+    // A segmented send whose payload the card reads where it lies: `headers`
+    // is the start of the frame, `pieces` the payload after the headers.
+    // On success the queue holds `cookie` until the send completes.
+    bool ethernet_ip_tx_post_gather_lane(EthernetQueues &queues, unsigned index, uint16_t bytes,
+                                         const cx5::EthernetTxMetadata &metadata, const uint8_t *headers,
+                                         uint16_t headers_bytes, const cx5::EthernetTxPiece *pieces, unsigned count,
+                                         void *cookie, int held_generation = -1);
+    void ethernet_tx_drop_held(TxQueue &queue);
+    // What the completion queue being made is given (create_cq reads it).
+    uint16_t cq_period_ = 0, cq_count_ = 0;
     uint32_t max_payload_requested = 0;
     char payload_note[64] = {};
     uint64_t relaxed_ordering_keys = 0;
     bool ack_request_every_packet = false;
 
 private:
+    // The timestamp format new queues are made with: 0 free running, 1 the
+    // card's default (start() says which, from the capabilities).
+    uint8_t sq_ts_format_ = 0, rq_ts_format_ = 0, qp_ts_format_ = 0;
     static constexpr uint32_t max_pages = uint32_t(Buffer::max_allocation_bytes / 4096);
+    // The most a start-up phase may ask for, over as many pools as it takes:
+    // 4 GiB, a bound on a damaged answer and nothing a card is known to want.
+    static constexpr uint32_t max_startup_pages = 1u << 20;
     // One piece of steering memory is 16 MiB at most. On firmware 16.28.2006
     // a 32 MiB piece takes two batches of host pages and then never answers:
     // the command times out and the port is quarantined. 16 MiB takes 36 ms.

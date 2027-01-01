@@ -60,4 +60,4 @@ peer is enough), and macOS receives nothing on that port for the few seconds the
 
 ## Licence
 
-BSD-3-Clause; the channel header it uses, `driver/abi/realmlx5_devx.h`, is the driver's and Apache-2.0. See `NOTICE` in this directory and `PROVENANCE.md` at the top.
+BSD-3-Clause; the channel header it uses, `driver/abi/realmlx5_devx.h`, is the driver's and Apache-2.0. See `NOTICE`.

@@ -236,6 +236,69 @@ After a clean drain, with no stop or lane fault during the interval, expect
 `FullOther = 0`. A lock deferral or a blocked DMA window alone does not
 mean that a frame was refused.
 
+### Send service
+
+By default one pass at a time services every SQ: it takes the send
+completions, then copies up to eight staged frames to the DMA slots and rings
+the doorbells. The pass holds the Ethernet data lock and tries the verbs
+lock, so a sending thread that finds either taken leaves its frame staged for
+the workloop, which gets to it after its receive work. Three settings change
+that. `RealMLX5EthTxDirect` defaults to 1; the other two default to 0. With all
+three at 0 the behaviour is the one above. Set them with
+`realmlx5 set --interface "$IF" NAME VALUE`.
+
+| Setting | Effect | Applies |
+|---|---|---|
+| `RealMLX5EthTxDirect 1` (the default) | Each SQ is serviced on its own. The sending thread takes its SQ's completions and posts its own frame; other SQs are serviced by other threads at the same time. Needs the dedicated Ethernet doorbell page; `RealMLX5EthTxDirectActive` says whether the running engine has it. | Next start of the interface (down, then up). |
+| `RealMLX5EthTxWorkers N` (1 to 8) | N send threads. SQ `i` belongs to thread `i % N`. The workloop wakes them when an interrupt arrives, before its receive work, and again after arming; it no longer services SQs itself except on the watchdog's pass. Only with `RealMLX5EthTxDirect 1`; `RealMLX5EthTxWorkersActive` is the number running. | Next start of the interface. |
+| `RealMLX5EthChannels 1` (the default) | Each receive worker beyond the first has its own MSI-X vector, event queue and thread: it polls its receive queues, hands the frames to the stack and re-arms itself, without the workloop. With direct sending it also takes the completions of its send queues (SQ `i` belongs to worker `i % workers`). Needs one vector per such worker; `RealMLX5EthChannelVectors` is what macOS granted and `RealMLX5EthChannelsActive` the number running (0: the workloop wakes helper threads, as before). `RealMLX5EthChannelN` gives each one's counts. | Next start of the interface. |
+| `RealMLX5EthTxHandoff 1` (default 0) | With channels and direct sending, the sending thread stages a frame and wakes the channel that owns the SQ, which posts it. Tested offline only. | At once. |
+| `RealMLX5EthTxPollMicroseconds N` (0 to 5000, default 5000) | With direct sending, a sender whose SQ has no room stays on it, taking its completions and posting what is staged every 5 microseconds, for at most N microseconds before the frame is refused. macOS answers a refused frame by cutting that connection's window to one segment, so refusals show as resends. `RealMLX5EthTxPollStays` and `…PollPasses` count the stays and their looks; `RealMLX5EthTxFull` the refusals left. At 200 a ConnectX-7 sending 8 streams a link still refused 89 to 612 frames a run, and 5 of 94 runs left a connection idle for seconds with a piece missing; at 5000 it refused 0 to 6 and none of 40 runs did, at the same speed. | At once. |
+| `RealMLX5EthTxSingleCopy 1` (the default) | With direct sending, a sender that finds its SQ free, nothing staged on it and room on the card copies the frame from the stack's buffers straight into the card's buffer. Otherwise the frame is staged and copied twice, as before. `RealMLX5EthTxSingleCopyPosts` counts them. | At once. |
+| `RealMLX5EthChannelSpare0 1` (default 0) | With channels, TCP and UDP are steered only to the channels' receive queues and hashed only to their send queues, so the workloop carries none of it. | Next start of the interface. |
+| `RealMLX5EthRxOwnInput 1` (default 0) | With channels, and where `RealMLX5EthSyncInput` is `on`: a channel gives its lists to the stack on its own thread, where it otherwise passes them to a delivery thread under a lock shared by the port. `own_lists=` in each `RealMLX5EthChannelN` counts them. Not yet run on a card. | At once. |
+| `RealMLX5EthTxCqPeriodMicroseconds N` (0 to 4095), `RealMLX5EthTxCqCount N` (0 to 65535), both default 0 | Interrupt moderation for the send completion queues, as `RealMLX5EthRxCqPeriodMicroseconds` and `RealMLX5EthRxCqCount` are for receive: an event after N microseconds or N completions, whichever is first. With both 0 every send completion raises an event and wakes a channel, though a sender takes its own queue's completions when it posts. Linux runs these queues at 16 and 32. On the ConnectX-7 in a virtual machine, with the send path that still copied, 16 and 32 gained nothing in send and added 7 to 14 microseconds to small-message round trips, so the default stayed 0; not run on the ConnectX-5. | Next start of the interface. |
+| `RealMLX5EthTxFullQuiet 1` (default 0) | A frame refused because its SQ had no room is not reported to the stack. Reported, the stack cuts that connection's window to one segment; unreported, it is a lost frame that TCP repairs by its ordinary means. `RealMLX5EthTxFullUntold` counts them. For testing against connections that stop for seconds under load: on a ConnectX-7 at 8 streams a link, 2 of 14 runs had one with 0, and 1 of 40 finished late with 1, which is too few runs to decide. | At once. |
+| `RealMLX5EthTxFlowSpread 1` (default 0) | A flow seen for the first time, or again after a pause, takes the next SQ in turn and keeps it while it sends, where the flow's hash alone puts several busy flows on one SQ and leaves others empty. `RealMLX5EthTxFlowsGiven` counts flows given an SQ, `…FlowsShared` frames that fell back to the hash. Not yet run on a card. | At once. |
+| `RealMLX5EthTxSlotReuse 1` (the default) | An SQ with nothing outstanding starts again at the first of its 32 slots, so a queue with a frame or two in flight keeps writing the same 64 to 128 KiB. With 0 it goes round all 32, as before. Not yet run on a card. | At once. |
+| `RealMLX5EthTxNoCopy N` (default 1 where the system has no IOMMU for the card, 0 behind one; at once) | A segmented TCP send on the single-copy path is posted with its headers in the work element and its payload left in the stack's buffers: up to 40 pieces the card reads where they lie, through a key that names device addresses as they are (Linux's mlx5e sends this way). The packet is kept until the card completes the send, or until the send queue is destroyed, and then released. A frame in more pieces, or whose memory the card has no address for, is copied as before. `RealMLX5EthTxNoCopyPosts` counts these sends, `RealMLX5EthTxNoCopyUnplaced` the ones copied for want of addresses or for too many pieces, `RealMLX5EthTxNoCopyRefused` the ones the work element could not carry, and `RealMLX5EthTxNoCopyHeld` the packets held at this moment (sends posted to a link that is down stay held until it returns or its queues are destroyed; 0 when up and idle). On a Mac the card sits behind the IOMMU, and a page of the stack's has no device address until it is mapped: see the next row. Measured with the copy merely skipped (wrong bytes sent, a measurement build): ConnectX-7 in a virtual machine, both links, 8 streams a link, 117 Gbit/s with the copy and 193 without. With the path itself, same machine and load (2026-12-28): 132 to 140 Gbit/s off and 164 to 175 on at MTU 9000, 131 to 135 off and 148 on at MTU 1500 on the Mac side, IPv6 alike; Linux on the same links sends 177 to 191. On the ConnectX-5 Ex in a Thunderbolt enclosure the tunnel bounds the rate and the path changes nothing in speed. A send that finds its queue in another thread's hands, or full, is staged by reference (the packet and where its payload lies, not a copy) and posted by the queue's next owner: `RealMLX5EthTxNoCopyReferenced`. `RealMLX5EthTxNoCopyStaged` counts those staged as a copy all the same. |
+| `RealMLX5EthTxNoCopyPieces N` (1 to 40, default 40), `RealMLX5EthTxNoCopySingleMin N` (bytes, default 2048, 0 for never) | The most pieces a send without the copy carries, and the least TCP payload of a frame of one segment (the last frame of a write) that goes by its pieces rather than a copy. For measuring each apart; both hold for every interface of the driver. Not yet run on a card. | At once. |
+| `RealMLX5EthTxNoCopyMapMegabytes N` (no longer used) | Behind an IOMMU a page of the stack's has no device address until it is mapped. Each large send now maps its own pages when the driver takes the packet and unmaps them when the packet is freed, so a page is mapped only while a packet holds it. `RealMLX5EthTxNoCopyMapPagesTotal` counts pages mapped, `RealMLX5EthTxNoCopyMapNanoseconds` and `RealMLX5EthTxNoCopyUnmapNanoseconds` the time spent, `RealMLX5EthTxNoCopyMapLive` the packets with mappings now and `RealMLX5EthTxNoCopyMapRefused` the sends copied for want of a mapping. The earlier design kept mappings for reuse after the send (this setting bounded them); a page so kept could be given back by the stack while still mapped, and the kernel panics on that (`pmap_recycle_page: page is referenced`, ConnectX-5 Ex, 2026-12-28). Run on the ConnectX-5 Ex in a Thunderbolt enclosure (2026-12-28): the data is correct and nothing stays mapped, but a page costs about 2 microseconds to map and 4 to unmap alone, 9 and 19 with eight senders, since the mappings go through one lock: 4.7 Gbit/s with 8 streams and 9.5 with one, against 52 and 46 with the copy. That was one mapping a page. A send now maps all its pages in one call, with the objects a mapping needs kept and used again, and a finished packet is unmapped and freed by a thread of its own (`RealMLX5EthTxNoCopyMapSends`, `RealMLX5EthTxNoCopyUnmapWaiting`, `RealMLX5EthTxNoCopyUnmapInline`); not yet run on a card. So behind an IOMMU the copy is the default, and `RealMLX5NoIOMMU` in the registry says which case a machine is. | - |
+| `RealMLX5EthRxLoanMinBytes N` (default 32768) | A channel gives the stack a frame of at least N bytes in the buffer it was received or merged into, as a chain of pieces of at most `RealMLX5EthRxLoanPieceBytes` (16384, the stack's largest cluster), with no second copy. 32768 is the default: every lent frame holds a 64 KiB buffer until the stack frees it, so small frames exhaust the pool and are copied. Once used, the driver stays loaded until restart. Run on the ConnectX-7 in a virtual machine (dual-link receive 135 to 170-187 Gbit/s) and on the ConnectX-5 Ex in a Thunderbolt enclosure (2026-12-28: checksummed receives over IPv4 and IPv6, link down and up and MTU changes under load with every buffer returned; the tunnel bounds the rate, so no gain in speed there). | Next start of the interface; 0 at once. |
+| `RealMLX5EthTxWaitMicroseconds N` (1 to 5000) | A sender whose SQ has no staging room after one completion pass sleeps up to N microseconds for a pass to free some, then tries once more, before the frame is refused. | At once. |
+
+An SQ has one owner at a time, chosen by a flag that is tried and never waited
+for. A thread that finds it taken asks the owner to look again and goes on;
+the owner repeats its pass, up to eight times, while it is being asked.
+`RealMLX5EthTxDmaBlocked` then counts once per SQ pass, not once per pass
+over all SQs, so its values in the two models are not comparable.
+
+| Counter | What advances it |
+|---|---|
+| `RealMLX5EthTxDirectPosts`, `…DirectCompletions` | Frames posted and send completions taken on a sending thread. |
+| `RealMLX5EthTxLaneBusy` | A thread found the SQ owned and left its work to the owner. |
+| `RealMLX5EthTxLaneAgain` | An owner ran another pass because it was asked to. |
+| `RealMLX5EthTxLaneDeferred` | An owner stopped after eight passes with work still asked for; the workloop is signalled. |
+| `RealMLX5EthTxWorker<i>Signals`, `…Runs`, `…Completions`, `…Posted`, `…Deferred` | Per send thread: wakes requested, wakes run, completions taken, frames posted, runs that ended with work still asked for. |
+| `RealMLX5EthTxWaits`, `…WaitWakes`, `…WaitTimeouts` | Senders put to sleep for room; those woken by room (or by a stop); those ended by the time limit. |
+| `RealMLX5EthTxRefusedStopped`, `…RefusedDown`, `…RefusedClosed`, `…RefusedGated` | Frames from the stack that were freed and answered with `ENETDOWN`: the queues were stopped; the interface was not up; the driver's callbacks were closed; the packet gate or the administrative state refused. |
+| `RealMLX5EthTxHeld`, `…HeldSent` | Frames the stack sent during an MTU change, kept in order (up to 8,192) and sent when the change finished. A frame over that count, or a change that ends with the port closed, is counted in `…RefusedGated`. |
+| `RealMLX5EthTxStopFlushed`, `…StopFlushTimeouts` | Frames posted and completions taken while a stop waited for the send queues to empty (at most 30 ms), and stops where they did not empty in that time. |
+
+The wait is the only way this interface can tell the stack to stop. The
+service is an `IOEthernetInterface` that the stack pushes frames into: it
+calls the driver's output on the sending thread and takes an error as a lost
+frame. Stopping and starting a sender (flow advisory) needs the interface to
+be one the stack queues for and the driver pulls from (`IFEF_TXSTART`:
+`ifnet_enqueue`, `ifnet_dequeue`, `ifnet_start`). Those calls are in
+`com.apple.kpi.private`, which a third-party extension cannot link, and
+IONetworkingFamily's form of them (`configureOutputPullModel`,
+`dequeueOutputPackets`, `signalOutputThread`, the `outputStart` method) is in
+the family's binary but not in the SDK's headers. The driver does not use
+them. A sleeping sender holds its socket; when the sender is the interface's
+input thread answering an acknowledgement, receive processing waits with it,
+which is why the limit is short and the default is off.
+
 ## Queue ownership and service
 
 1. **Place flows.** For RSS use one table entry per RQ for powers of two.
@@ -492,3 +555,20 @@ output and metadata per RQ (688 aggregates containing 2,912 segments).
    zero corruption, loss/retry accounting, echo latency, metadata fault
    recovery and simultaneous RDMA checks. Short aggregate results cannot
    replace any of those gates.
+
+## Open: the send copy behind an IOMMU
+
+On a Mac the card sits behind the IOMMU and a large send is copied into the driver's own mapped pool; with no IOMMU (a guest in a virtual machine) the card reads the stack's pages where they lie. The copy is the faster of the paths tried on a Mac, and on a Thunderbolt enclosure the tunnel bounds the rate before it does. On faster links it becomes the limit: in a virtual machine with 16 processors the same copy held a ConnectX-7 at 117 to 140 Gbit/s where sending without it reached 160 to 175 and Linux 177 to 191.
+
+What was tried on the ConnectX-5 Ex (2026-12-28), 8 streams:
+
+| Send path | Gbit/s | Idle | |
+|---|---|---|---|
+| Copy | 52 | 43 to 49% | the default |
+| Mappings kept for reuse after the send | 51 | as the copy | panics: a page the stack gives back is still mapped. Kept in the source behind the build flag `REALMLX5_SEND_MAP_CACHE`, off |
+| A mapping for each send, one call, kept objects, unmapped by another thread | 45 | 5 to 10% | 4 microseconds to map and 6 to unmap with one sender, 70 and 95 with eight |
+| A mapping for each page | 4.7 | | |
+
+The macOS IOMMU maps and unmaps through one lock and invalidates on each unmap, so a mapping for each send is bounded near 100,000 sends a second for the whole machine, about 50 Gbit/s at 64 KB, however many processors send. Linux allocates device addresses from caches kept for each processor and defers the invalidation.
+
+Not tried: a packet pool the driver owns and maps once, which the stack fills (the system's newer packet interface, not published for kernel extensions); whether the stack then copies into that pool for an ordinary socket is not established. Not measured: the copy on a Mac with the card in a PCIe slot, where it should scale with processors.

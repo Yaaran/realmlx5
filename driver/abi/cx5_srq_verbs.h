@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Shared receive queue declarations that Apple's <infiniband/verbs.h> leaves
  * out. Apple's librdma exports the functions (ibv_create_srq and the rest)
  * and its kernel core implements them; only the header is silent. The

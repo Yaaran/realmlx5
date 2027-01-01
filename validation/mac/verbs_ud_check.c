@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Unreliable-datagram queue pairs through the standard verbs, both ways,
  * against a peer running this same source (Linux with rdma-core, or macOS
  * with realmlx5 where the process posts for itself: REALMLX5_USER_POST=1

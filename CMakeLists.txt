@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # realmlx5: kernel extension, verbs provider, userspace libraries, tools and
 # offline tests. Nothing here installs, loads or signs anything.
 #
@@ -11,8 +12,8 @@ project(realmlx5 VERSION 1.0 LANGUAGES C CXX)
 # The version people see, and the same release in the form a kernel extension
 # must use: macOS accepts only d, a, b and fc stages there, so the release
 # candidate "rc" is "fc1". Change both together.
-set(REALMLX5_VERSION 1.0rc)
-set(REALMLX5_KEXT_VERSION 1.0fc1)
+set(REALMLX5_VERSION 1.0rc2)
+set(REALMLX5_KEXT_VERSION 1.0fc2)
 
 if(NOT APPLE)
   message(FATAL_ERROR "realmlx5 builds on macOS. The Linux peer programs are built as docs/install.md describes.")
@@ -46,7 +47,19 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(REALMLX5_REVISION_FILE ${CMAKE_BINARY_DIR}/source-revision.txt)
 add_custom_target(source_revision
   COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${REALMLX5_REVISION_FILE} -P ${CMAKE_SOURCE_DIR}/tools/source-revision.cmake
-  BYPRODUCTS ${REALMLX5_REVISION_FILE} VERBATIM)
+  BYPRODUCTS ${REALMLX5_REVISION_FILE} ${REALMLX5_REVISION_FILE}.h VERBATIM)
+
+# A production build (the default) has no test settings, no raw command to the
+# card and no timing or trace readouts; -DREALMLX5_DEBUG=ON builds them into
+# the driver and the tool (python3 tools/build.py native --debug). The driver
+# says which it is in RealMLX5DebugBuild.
+option(REALMLX5_DEBUG "Build the test settings, the raw command and the trace readouts" OFF)
+if(REALMLX5_DEBUG)
+  set(REALMLX5_DEBUG_VALUE 1)
+else()
+  set(REALMLX5_DEBUG_VALUE 0)
+endif()
+add_compile_definitions(REALMLX5_DEBUG=${REALMLX5_DEBUG_VALUE})
 
 add_subdirectory(driver)
 add_subdirectory(lib/devx)

@@ -693,7 +693,7 @@ static struct rmx_obj *made(struct rmx_ctx *ctx, int result, uint32_t status, ui
 enum { icm_piece = 0x10008, icm_key = 0x10200 };
 struct rmx_obj *rmx_icm_alloc(struct rmx_ctx *ctx, int kind, unsigned log_bytes, uint64_t *address) {
     if (address) *address = 0;
-    if (!ctx || !address || kind < 0 || kind > 1 || log_bytes > 63) {
+    if (!ctx || !address || kind < 0 || kind > RMX_ICM_PATTERN || log_bytes > 63) {
         errno = EINVAL;
         return NULL;
     }

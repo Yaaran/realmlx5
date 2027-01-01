@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The RDMA data path's formats as plain values: scatter entries, send
 // requests, a connection's parameters and completions.
 #pragma once
@@ -22,6 +23,12 @@ size_t create_user_mkey(uint8_t *wire, size_t capacity, uint32_t pd, uint8_t key
 // indirect with room for one entry (the device counts in fours).
 // `invalidate` lets the peer's SEND-with-invalidate release it (type 2).
 size_t create_window_mkey(uint8_t *wire, size_t capacity, uint32_t pd, uint8_t key, bool invalidate);
+// CREATE_MKEY for a key that names device addresses as they are (no
+// translation table), over the whole address space, for local reading only:
+// what a send uses to have the card read buffers it was not given in
+// advance. Linux's mlx5e makes the same key for its send path, with local
+// writing as well.
+size_t create_physical_mkey(uint8_t *wire, size_t capacity, uint32_t pd, uint8_t key);
 // One CREATE_MKEY carries at most this many translation entries.
 constexpr size_t max_mkey_pages = (max_command_bytes - 0x110) / 8;
 // A registration too long for the ordinary command goes as a long one. Two

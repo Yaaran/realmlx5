@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The port's medium as macOS shows it: link speed and type, the speeds the
 // port can run, and the medium a user asked for.
 #pragma once
@@ -65,7 +66,7 @@ public:
 // port sample must not clear a failed publication or postpone its retry.
 class ManagedMediaSchedule {
     static constexpr uint64_t ms = 1000000;
-    uint64_t sample_at_ = 0, pcie_at_ = 0;
+    uint64_t sample_at_ = 0, pcie_at_ = 0, wire_at_ = 0;
     bool pending_ = false;
 
 public:
@@ -83,6 +84,16 @@ public:
         sample_at_ = now + (pending_ ? 100 : 500) * ms;
         pcie = now >= pcie_at_;
         if (pcie) pcie_at_ = now + 1000 * ms;
+        return true;
+    }
+    // Ten times a second, whatever the samples above do: when the interface's
+    // counters are levelled with the wire. The system reads those counters
+    // once a second on a clock of its own, so a levelling once a second
+    // would fall twice in one of its seconds and not at all in another.
+    bool wire_due(uint64_t now) {
+        if (now < wire_at_) return false;
+        // Kept in step rather than restarted from now, unless far behind.
+        wire_at_ = now - wire_at_ < 100 * ms ? wire_at_ + 100 * ms : now + 100 * ms;
         return true;
     }
     unsigned limit(uint64_t now, unsigned watchdog_ms) const {
@@ -180,31 +191,38 @@ inline ManagedMedia managed_media_running(const Hca::PortMedia &port) {
         if (!gbps) return by_rate();
     }
     if (ext) {
+        // The extended operational bit (PTYS ext_eth_proto_oper): its rate
+        // and, on a direct-attach cable, the Darwin medium of that lane
+        // count. Rates with no copper medium in Darwin report the rate alone.
+        struct ExtendedMode {
+            uint8_t bit;
+            uint16_t gbps;
+            uint32_t copper;
+        };
+        static constexpr ExtendedMode extended[] = {
+            {1, 1, 0},
+            {4, 10, IFM_10G_CR1},
+            {5, 40, IFM_40G_CR4},
+            {6, 25, IFM_25G_CR},
+            {7, 50, IFM_50G_CR2},
+            {8, 50, IFM_50G_CP},
+            {9, 100, IFM_100G_CR4},
+            {10, 100, IFM_100G_CP2},
+            {11, 100, IFM_100G_CR_PAM4},
+            {12, 200, IFM_200G_CR4_PAM4},
+            {13, 200, 0},
+            {14, 200, 0},
+            {15, 400, 0},
+            {16, 400, 0},
+            {17, 400, 0},
+        };
         uint32_t rate = 0, copper = 0;
-        switch (ext) {
-        case 1u << 1: rate = 1; break;
-        case 1u << 4:
-            rate = 10;
-            copper = IFM_10G_CR1;
-            break;
-        case 1u << 5:
-            rate = 40;
-            copper = IFM_40G_CR4;
-            break;
-        case 1u << 6:
-            rate = 25;
-            copper = IFM_25G_CR;
-            break;
-        case 1u << 7:
-            rate = 50;
-            copper = IFM_50G_CR2;
-            break;
-        case 1u << 9:
-            rate = 100;
-            copper = IFM_100G_CR4;
-            break;
-        default: return by_rate();
-        }
+        for (const auto &mode : extended)
+            if (ext == (1u << mode.bit)) {
+                rate = mode.gbps;
+                copper = mode.copper;
+            }
+        if (!rate) return by_rate();
         if (gbps && gbps != rate) return {};
         gbps = rate;
         if (!legacy && port.connector == direct) subtype = copper;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 // Original interoperability declarations, verified against macOS 27 26A5425a.

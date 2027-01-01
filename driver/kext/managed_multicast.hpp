@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // clang-format off
 // Not formatted: the offline fixtures in tests/fixtures/managed_multicast and
 // tests/fixtures/managed_stats lift code out of this file by its exact lines.

@@ -64,6 +64,13 @@ with the requested value and for the link to be active. On a successful
 resize the selected port reports `RealMLX5MtuState=committed`, a new
 `RealMLX5MtuGeneration` and `RealMLX5EthernetMTU` equal to the requested MTU.
 The hardware administrative and vport frame sizes include 22 extra bytes.
+Frames the system sends while the change is in progress are kept, in order
+and up to 8,192, and sent when it finishes (`RealMLX5EthTxHeld`,
+`RealMLX5EthTxHeldSent`). Going to a smaller MTU, a kept frame built for the
+old one may no longer fit and is refused. Checked on a ConnectX-7 in a
+virtual machine on 2026-12-28: 40 changes under TCP load in both directions,
+every kept frame sent and no connection left crawling, where 6 of 80 changes
+had left one before. Not yet run on the ConnectX-5.
 Check the GID and active RoCE MTU before reconnecting. If the values
 disagree, keep transfers paused and inspect the driver's refusal and
 `RealMLX5MtuScope` diagnostics.
@@ -80,12 +87,52 @@ At Ethernet MTU 4096 the provider advertises 2048, but
 `validation/runners/native_cross_host.py` accepts only 1024 or 4096. Use `--path-mtu 1024`
 there; a 4096-byte operation can span multiple packets.
 
-Changing the MTU also requires evidence that no other host shares the card,
-because the change affects both ports. A card whose firmware offers no
-multi-host inventory register is treated as a single-host card, which is the
-case for the lab ConnectX-5 Ex. A card that offers the register must name this
-Mac as its only host; if it cannot, the change is refused and
-`RealMLX5MtuScope` reads `pair-refused`. No per-card build is needed.
+Before it writes, the driver checks whose port the change touches, and
+`RealMLX5MtuScope` says which of two checks it made:
+
+- `paired`: another function of the card is also this driver's (the two ports
+  of a two-port card). Both functions are held for the change and each must
+  show its own port and module, with nothing shared, and that no other host
+  shares the card. A card whose firmware offers no multi-host inventory
+  register is treated as a single-host card, which is the case for the lab
+  ConnectX-5 Ex. A card that offers the register must name this Mac as its
+  only host; if it cannot, the change is refused with `pair-refused`.
+- `single-function`: this driver holds one function and no other of the same
+  card: a one-port card, a function given to a virtual machine while the other
+  stays with its host, or a second function that another driver holds (that
+  one is waited for, for a second, before it is taken as not ours). The
+  function is held and examined alone. The write names the function's own port
+  (`local_port` 1 of the port MTU register, and the function's own vport), as
+  the Linux driver does it without asking the other function, so what needed
+  the second function is not required: its presence and pin, function numbers
+  0 and 1, a card of exactly two functions, bus and device numbers in firmware
+  equal to the system's (a hypervisor renumbers them), and ports, modules,
+  addresses and host identity compared across the two. What the function says
+  about itself is still required, including the host inventory; a refusal
+  there reads `single-refused`. `driver/kext/managed_scope_single.hpp` has the
+  list.
+
+A change that cannot start, or stops at a check, leaves the reason in
+`RealMLX5MtuScope` and returns "Resource busy" or "Operation not supported":
+`sibling-not-ready` or `owner-busy` (the other function is still starting or
+is in a change of its own), `sibling-not-ours-yet`, `function-not-ready`,
+`pci-identity-refused` or `pcie-capability-refused` (not an Ethernet PCIe
+endpoint as the driver knows one), `pci-refused` (extended capability list,
+with `RealMLX5MtuScopePciOffset` and `RealMLX5MtuScopePciWord`),
+`query-refused` (a firmware read, with `RealMLX5MtuScopeCommand`, `Register`,
+`Syndrome` and `Error`, and what was read in `RealMLX5MtuScopePF0Detail` or
+`PF1Detail`), `pair-refused`, `single-refused`, `interface-binding-stale`,
+`owner-lost`, and for a registry that is not as expected or changed under the
+check `no-pci-bridge`, `no-bridge-parent`, `bus-survey-failed`,
+`bridge-changed`, `function-attachment-changed`, `function-identity-stale`,
+`pci-changed`, `interface-closing`. A function held alone may also be an
+endpoint integrated in the root complex (PCIe device type 9), which is how a
+hypervisor can present a passed-through card on its root bus; a pair must be
+ordinary endpoints. `checking` is shown only while the check runs. No per-card build
+is needed.
+
+The single-function check has been run on simulated evidence only
+(`test-scope-single`), not on a card.
 
 On the lab Mac (generic build, 2026-12-22) each port was changed from 9000 to
 1500 and back while the other carried traffic, and byte-verified RDMA passed on
@@ -145,7 +192,7 @@ a batch uncredited. Keep the service enabled during measurements.
 macOS counts transmit bytes before driver padding. Compare queue and peer
 statistics for physical frames and use verified payload bytes for goodput.
 
-**The `mcdma2` command** (in the mcdma2 repository). `mcdma2 configure` leaves Ethernet addresses and
+**The `mcdma2` command** (in the mcdma2 repository, which is historical and not in use). `mcdma2 configure` leaves Ethernet addresses and
 neighbors to macOS. `mcdma2 test`, `detect` and `bandwidth` use on-demand IPv6 discovery
 for Ethernet links and require Python 3 and this repository's `validation/runners/`
 directory. Select the destination with `mcdma2 map MAC_ID:INTERFACE PEER_ID/INTERFACE`

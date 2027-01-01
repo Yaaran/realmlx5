@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
 /* Object bounds the kernel enforces and the userspace provider mirrors in

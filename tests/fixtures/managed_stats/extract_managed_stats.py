@@ -109,9 +109,9 @@ def main():
             one_index(hpp, "    static void *packet_next(void *,void *packet);",
                       "packet-next-decl"):
             one_index(hpp,
-                      "    static bool packet_offload(void *,void *packet,"
-                      "cx5::EthernetTxMetadata &metadata);",
-                      "packet-offload-decl") + 1]),
+                      "                                cx5::EthernetTxPiece *out,"
+                      "size_t capacity);",
+                      "packet-pieces-decl") + 1]),
         "".join(hpp[one_index(hpp, line, "member")] for line in [
             "    ifnet_t interface_=nullptr;",
             "    bool managed_=false;",
@@ -124,6 +124,15 @@ def main():
             "    NetworkDataPath path_{};",
             "    Statistics statistics_{};",
             "    RxFailures rx_failures_{};",
+            "    uint64_t out_down_=0;",
+            "    uint64_t out_full_untold_=0;",
+            "    bool out_full_quiet_=false;",
+            "    static constexpr uint8_t rx_credit_learning=0, rx_credit_stack=1, "
+            "rx_credit_ours=2;",
+            "    static constexpr uint32_t rx_credit_lists=32;",
+            "    uint8_t rx_credit_mode_=rx_credit_learning;",
+            "    uint32_t rx_credit_votes_=0;",
+            "    bool rx_credit_last_=false;",
         ]),
     ]
 
@@ -134,10 +143,12 @@ def main():
                    "packet-length"),
         definition(cpp, "size_t RdmaNetwork::packet_read(void *,void *packet,"
                         "uint64_t offset,uint8_t *destination,", "packet-read"),
-        definition(cpp, "void RdmaNetwork::packet_release(void *,void *packet) {",
+        definition(cpp, "void RdmaNetwork::packet_release(void *context,void *packet) {",
                    "packet-release"),
         definition(cpp, "bool RdmaNetwork::packet_offload(void *,void *packet,"
                         "cx5::EthernetTxMetadata &metadata) {", "packet-offload"),
+        definition(cpp, "size_t RdmaNetwork::packet_pieces(void *context,void *packet,"
+                        "uint64_t offset,uint32_t length,", "packet-pieces"),
         definition(cpp, "void RdmaNetwork::count_rx_failure("
                         "cx5::EthernetReceiveStage stage,int error,",
                    "count_rx_failure"),

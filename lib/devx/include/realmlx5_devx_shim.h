@@ -67,10 +67,13 @@ int rmx_steering(struct rmx_ctx *ctx);
  * bytes, a whole number of the device's blocks; the driver chooses where,
  * and `address` is that device address. rmx_obj_destroy frees it. errno
  * ENOSPC when no such piece is left, ENOTSUP from an older driver.
+ * RMX_ICM_PATTERN is the memory a card with steering format 1 or later
+ * (ConnectX-6 Dx on) keeps the patterns of header rewriting in: EINVAL
+ * where the device has none or the driver does not hand it out.
  * With the capability the port also takes the flow table, flow group and
  * flow entry commands through rmx_obj_create (and a change of an entry
  * through rmx_cmd), for receive and transmit tables of its own. */
-enum { RMX_ICM_ENTRIES = 0, RMX_ICM_REWRITE = 1 };
+enum { RMX_ICM_ENTRIES = 0, RMX_ICM_REWRITE = 1, RMX_ICM_PATTERN = 2 };
 struct rmx_obj *rmx_icm_alloc(struct rmx_ctx *ctx, int kind, unsigned log_bytes, uint64_t *address);
 /* A memory key over one piece, in a protection domain made with
  * rmx_obj_create through the same port (there ibv_reg_dm_mr): local and

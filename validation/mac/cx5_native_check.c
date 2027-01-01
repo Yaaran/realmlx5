@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Original native-librdma acceptance check; no substitute device enumeration. */
 #include <infiniband/verbs.h>
 #include "../../driver/abi/cx5_device.h"

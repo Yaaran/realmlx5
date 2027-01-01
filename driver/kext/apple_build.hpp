@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Which macOS build the kernel is, and whether it is one of those the RDMA
 // family's structures were compared on (driver/abi/apple_build_ids.h).
 #pragma once

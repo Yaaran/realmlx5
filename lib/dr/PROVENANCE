@@ -18,4 +18,10 @@ OpenIB.org BSD (MIT variant) license, licenses/COPYING.BSD_MIT. Every file keeps
 compat/ and src/os/ are written for this library (the macOS stand-ins and the layer over the realmlx5 DevX
 shim) and are under the same OpenIB.org BSD (MIT variant) license.
 
-Changes to rdma-core files: none.
+Changes to rdma-core files: one.
+
+src/dr/dr_domain.c, dr_domain_check_icm_memory_caps: the least rule memory a device must report to get a
+domain is 2 MiB (DR_CHUNK_SIZE_32K entries) where rdma-core has 64 MiB (DR_CHUNK_SIZE_1024K). The driver
+hands a port no more than 16 MiB of steering memory at once (ConnectX-5 firmware 16.28.2006 does not answer
+past that), and src/os/os.c reports the device to the engine as having that much. The change is marked
+"realmlx5-dr" in the file.

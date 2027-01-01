@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 // The connection a root process opens on a port to issue its own firmware
 // commands (driver/common/cx5_user_command.hpp, driver/abi/realmlx5_devx.h).

@@ -1,8 +1,10 @@
 #pragma once
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <functional>
@@ -43,6 +45,26 @@ inline void IOLockUnlock(IOLock *lock) {
     test_held_locks.pop_back();
     lock->unlock();
 }
+// Sleeping on an event under a lock, and waking its sleepers. One condition
+// for every event: a wakeup for another event is a spurious one, which the
+// callers recheck for anyway.
+using AbsoluteTime = uint64_t;
+constexpr uint32_t kMicrosecondScale = 1000;
+constexpr int THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1, THREAD_UNINT = 0;
+inline std::condition_variable_any test_sleep_condition;
+inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    *deadline =
+        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count()) + uint64_t(interval) * scale;
+}
+inline int IOLockSleepDeadline(IOLock *lock, void *, AbsoluteTime deadline, uint32_t) {
+    const std::chrono::steady_clock::time_point until{std::chrono::nanoseconds(deadline)};
+    return test_sleep_condition.wait_until(*lock, until) == std::cv_status::timeout ? THREAD_TIMED_OUT
+                                                                                    : THREAD_AWAKENED;
+}
+inline void IOLockWakeup(IOLock *, void *, bool) {
+    test_sleep_condition.notify_all();
+}
 // The kernel serializes the short Ethernet FIFO sections with a spinlock. The
 // offline harness only needs mutual exclusion, never interrupt semantics.
 using IOSimpleLock = std::mutex;
@@ -62,6 +84,13 @@ inline void IOSimpleLockUnlock(IOSimpleLock *lock) {
 inline void *test_task = reinterpret_cast<void *>(uintptr_t(0x7a51));
 inline void *current_task() {
     return test_task;
+}
+// Who that process is.
+inline int proc_selfpid() {
+    return 4242;
+}
+inline void proc_selfname(char *name, int room) {
+    if (room > 0) snprintf(name, size_t(room), "test-process");
 }
 inline void IODelay(unsigned) {}
 inline void IOSleep(unsigned milliseconds) {

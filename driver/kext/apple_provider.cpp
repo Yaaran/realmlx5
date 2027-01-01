@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The provider Apple's RDMA family calls (AppleProvider, declared in
 // apple_provider.hpp): verbs contexts, protection domains, memory regions,
 // queue pairs, completion queues and shared receive queues over KernelHca; the
@@ -9,14 +10,22 @@
 #include "cx5_context_join.h"
 #include "cx5_user_post.h"
 #include "cx5_dc.h"
+#include "realmlx5_qp_report.h"
 #include <string.h>
 #include <sys/errno.h>
 #ifndef CX5_NATIVE_TEST
 #include <ptrauth.h>
 #include <sys/systm.h>
+#include <kern/clock.h>
+#include <sys/proc.h>
 #define realmlx5_log IOLog
 #else
 #define realmlx5_log(...) ((void)0)
+#include <time.h>
+// The tests have no kernel clock; the same unit is close enough for them.
+static inline uint64_t mach_absolute_time() {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 // The tests' "process" is the test itself.
 static inline int copyin(uint64_t from, void *to, size_t bytes) {
     memcpy(to, reinterpret_cast<const void *>(from), bytes);
@@ -114,6 +123,9 @@ struct AppleProvider::Context {
     UserChannel *joined = nullptr;
     uint16_t uid = 0;
     void *task = nullptr; // the process that opened it
+    // That process as `realmlx5 rdma procs` names it.
+    int32_t owner_pid = 0;
+    char owner_name[16] = {};
     ~Context() {
         if (mapping_quota) mapping_quota->release();
     }
@@ -421,7 +433,7 @@ void AppleProvider::release_locks() {
     // describe is the same port's and goes with it too.
     for (unsigned i = 0; i < Hca::icm_kinds; ++i)
         if (icm_bits_[i]) {
-            IOFreeData(icm_bits_[i], icm_blocks_[i] / 8);
+            IOFreeData(icm_bits_[i], Hca::icm_map_bytes(icm_blocks_[i]));
             icm_bits_[i] = nullptr;
             icm_blocks_[i] = 0;
         }
@@ -432,6 +444,14 @@ void AppleProvider::release_locks() {
     if (eth_fifo_lock_) {
         IOSimpleLockFree(eth_fifo_lock_);
         eth_fifo_lock_ = nullptr;
+    }
+    for (auto &lock : eth_txq_lock_) {
+        if (lock) IOSimpleLockFree(lock);
+        lock = nullptr;
+    }
+    if (eth_wait_lock_) {
+        IOLockFree(eth_wait_lock_);
+        eth_wait_lock_ = nullptr;
     }
     if (eth_lock_) {
         IOLockFree(eth_lock_);
@@ -455,13 +475,33 @@ bool AppleProvider::prepare(Hca &hca) {
     // lock_. eth_fifo_lock_ is a leaf: it is taken alone, or while eth_lock_
     // and lock_ are held, and nothing is acquired while it is held. No holder
     // of eth_lock_ waits for lock_ or issues a firmware command.
+    //
+    // The send path adds two things to that order.
+    // eth_wait_lock_ (senders asleep for room) is taken with no other
+    // provider lock held; eth_fifo_lock_ may be taken inside it, nothing
+    // else. A sender sleeps on it only from the stack's output call, which
+    // runs on a thread that may sleep (the sending process, a TCP timer
+    // call or the interface's input thread), never from the workloop.
+    // TxQueue::busy (per-queue send service) is not a lock in this order:
+    // it is only ever tried, by a thread holding no spinlock, and its owner
+    // takes nothing but eth_fifo_lock_ (briefly, per frame) and, after
+    // letting go, eth_wait_lock_. An owner cannot outlive the engine: it
+    // holds an eth_tx_pins_ pin, which a stop and a quiesce wait out
+    // after closing admission.
     lock_ = IOLockAlloc();
     eth_lock_ = IOLockAlloc();
     command_lock_ = IOLockAlloc();
     eth_fifo_lock_ = IOSimpleLockAlloc();
+    bool queue_locks = true;
+    for (auto &lock : eth_txq_lock_) {
+        lock = IOSimpleLockAlloc();
+        queue_locks = queue_locks && lock;
+    }
+    eth_wait_lock_ = IOLockAlloc();
     events_lock_ = IOLockAlloc();
     address_lock_ = IOLockAlloc();
-    if (!lock_ || !eth_lock_ || !command_lock_ || !eth_fifo_lock_ || !events_lock_ || !address_lock_) {
+    if (!lock_ || !eth_lock_ || !command_lock_ || !eth_fifo_lock_ || !queue_locks || !eth_wait_lock_ || !events_lock_ ||
+        !address_lock_) {
         release_locks();
         return false;
     }
@@ -739,9 +779,11 @@ bool AppleProvider::mtu_lease_locked(const MtuLease &lease) const {
            lease.deletes_ == gid_deletes_;
 }
 bool AppleProvider::mtu_authority_locked(const MtuLease &lease, const MtuWriteAuthority &authority) const {
-    return authority.scope == MtuPhysicalScope::dedicated_pair && authority.engine == MtuEngineRetirement::complete &&
-           authority.binding_generation != 0 && authority.binding_generation == lease.generation_ &&
-           authority.binding_generation == mtu_generation_ && authority.guard.current();
+    return (authority.scope == MtuPhysicalScope::dedicated_pair ||
+            authority.scope == MtuPhysicalScope::single_function) &&
+           authority.engine == MtuEngineRetirement::complete && authority.binding_generation != 0 &&
+           authority.binding_generation == lease.generation_ && authority.binding_generation == mtu_generation_ &&
+           authority.guard.current();
 }
 bool AppleProvider::mtu_readback_matches(const Hca::MtuReadback &readback, uint16_t maximum_mtu, uint16_t bytes) const {
     if (bytes < 1280 || bytes > 9000 || maximum_mtu < bytes) return false;
@@ -766,8 +808,14 @@ AppleProvider::MtuAdmission AppleProvider::reserve_mtu(const void *ifnet, uint32
                                                        uint32_t current, uint32_t target, MtuLease &lease) {
     if (!ifnet || !index || !generation || lease.owner_ || target < 1280 || target > 9000) return MtuAdmission::invalid;
     if (!command_lock_ || !lock_) return MtuAdmission::stale;
+    // How long each of the two locks was waited for, in clock ticks, for
+    // the record of a slow change.
+    const uint64_t asked = mach_absolute_time();
     CommandGuard command(this);
+    const uint64_t commanded = mach_absolute_time();
     Guard guard(this);
+    mtu_reserve_waits_[0] = commanded - asked;
+    mtu_reserve_waits_[1] = mach_absolute_time() - commanded;
     if (mtu_target_ || mtu_stage_ != MtuStage::none || mtu_claim_valid_) return MtuAdmission::busy;
     if (!mtu_binding_locked() || ifnet != mtu_ifnet_ || index != mtu_index_ || generation != mtu_generation_ ||
         current != mtu_current_ || !hca_->mtu_confirmed(current))
@@ -1355,7 +1403,9 @@ unsigned AppleProvider::ethernet_eq_drain(Hca::EthernetQueues &queues, bool &rx,
     if (eth_admitted_) {
         // Both event queues are drained under the one admission lock; a
         // completion on either queue wakes the same service pass.
-        for (unsigned index = 0; index < Hca::EthernetQueues::ethernet_eq_count; ++index) {
+        // The two shared event queues only: a channel's is taken by its own
+        // thread, and two takers would each miss the other's events.
+        for (unsigned index = 0; index < Hca::EthernetQueues::ethernet_eq_shared; ++index) {
             bool eq_rx = false, eq_tx = false;
             count += hca_->ethernet_eq_drain(queues, index, eq_rx, eq_tx);
             rx = rx || eq_rx;
@@ -1520,7 +1570,9 @@ bool AppleProvider::ethernet_ip_start(Hca::EthernetQueues &queues, uint16_t mtu)
         if (!ready()) return false;
         hca = hca_;
     }
-    if (!hca->ethernet_ip_start(queues, mtu)) return false;
+    const bool started = hca->ethernet_ip_start(queues, mtu);
+    hca->ethernet_tx_orphans_free();
+    if (!started) return false;
     // Publish admission only after every queue, credit and MKey exists, and
     // only while the provider is not quiescing: quiesce() takes the same lock
     // before it invalidates completions, so either it sees no admission or
@@ -1529,8 +1581,15 @@ bool AppleProvider::ethernet_ip_start(Hca::EthernetQueues &queues, uint16_t mtu)
     {
         Guard guard(this);
         if (!quiescing_) {
+            // The send service model of this engine, before anyone is let in.
+            const bool lanes = ethernet_tx_lanes_requested() && hca->ethernet_uar_dedicated() && eth_fifo_lock_;
+            if (eth_fifo_lock_) IOSimpleLockLock(eth_fifo_lock_);
+            queues.tx_lanes = lanes;
+            __atomic_store_n(&eth_tx_lanes_, lanes, __ATOMIC_RELEASE);
+            __atomic_store_n(&eth_lane_deferred_flag_, false, __ATOMIC_RELEASE);
+            if (eth_fifo_lock_) IOSimpleLockUnlock(eth_fifo_lock_);
             __atomic_add_fetch(&eth_epoch_, 1, __ATOMIC_RELAXED);
-            eth_admitted_ = true;
+            eth_admitted_.set_ordered(true);
             admitted = true;
         }
     }
@@ -1551,6 +1610,16 @@ bool AppleProvider::ethernet_lro_merge(Hca::EthernetQueues &queues, bool on) {
     }
     return hca->ethernet_lro_merge(queues, on);
 }
+bool AppleProvider::ethernet_out_of_buffer(Hca::EthernetQueues &queues, uint32_t &dropped) {
+    CommandGuard command(this);
+    Hca *hca = nullptr;
+    {
+        Guard guard(this);
+        if (!ready()) return false;
+        hca = hca_;
+    }
+    return hca->ethernet_out_of_buffer(queues, dropped);
+}
 // Stop the Ethernet transmit engine: close admission, wait for senders that
 // were already inside, then stop the queues. False if a sender is still
 // copying after half a second, in which case the caller keeps the queues.
@@ -1561,13 +1630,15 @@ bool AppleProvider::ethernet_ip_stop(Hca::EthernetQueues &queues) {
     // bounded by one completion drain and at most eight posted frames.
     if (eth_fifo_lock_) {
         IOSimpleLockLock(eth_fifo_lock_);
-        eth_admitted_ = false;
+        eth_admitted_.set_ordered(false);
         __atomic_add_fetch(&eth_epoch_, 1, __ATOMIC_RELAXED);
         IOSimpleLockUnlock(eth_fifo_lock_);
     } else {
-        eth_admitted_ = false;
+        eth_admitted_.set_ordered(false);
         __atomic_add_fetch(&eth_epoch_, 1, __ATOMIC_RELAXED);
     }
+    // A sender asleep for room finds the engine closed when it wakes.
+    ethernet_tx_wake_all();
     if (!hca_ || !eth_lock_ || !eth_fifo_lock_) return false;
     // Wait out every producer that reserved before admission closed *before*
     // taking the data lock: it copies outside the lock and could otherwise
@@ -1576,16 +1647,55 @@ bool AppleProvider::ethernet_ip_stop(Hca::EthernetQueues &queues) {
     // arming waits for it.
     for (unsigned attempt = 0; attempt < 500; ++attempt) {
         IOSimpleLockLock(eth_fifo_lock_);
-        const bool idle = eth_tx_in_flight_ == 0;
+        const bool idle = eth_tx_pins_.idle();
         IOSimpleLockUnlock(eth_fifo_lock_);
         if (idle) break;
         IOSleep(1);
     }
+    // What the stack was told is sent should reach the wire: a run of
+    // segments lost here costs TCP a recovery of one segment per delayed
+    // acknowledgement. With no pin left and none to come, the queues are
+    // this thread's: post what is staged and take completions until both are
+    // empty, for at most ethernet_tx_flush_ms. A dead link or a card that is
+    // gone ends the wait at that limit and the frames are discarded as before.
+    if (__atomic_load_n(&eth_tx_lanes_, __ATOMIC_ACQUIRE)) {
+        uint64_t flushed = 0;
+        bool left = true;
+        for (unsigned attempt = 0; left && attempt <= ethernet_tx_flush_ms; ++attempt) {
+            IOSimpleLockLock(eth_fifo_lock_);
+            const bool idle = eth_tx_pins_.idle();
+            IOSimpleLockUnlock(eth_fifo_lock_);
+            if (!idle || quiescing_ || !hca_->transport.ready()) break;
+            left = false;
+            EthernetTxPass pass;
+            for (unsigned index = 0; index < queues.tx_count; ++index) {
+                ethernet_tx_lane_run(queues, index, pass, false);
+                Hca::TxQueue &t = queues.tx_at(index);
+                IOSimpleLockLock(eth_txq_lock_[index]);
+                const bool staged = t.ring.count() != 0;
+                IOSimpleLockUnlock(eth_txq_lock_[index]);
+                left = left || staged || t.posted_head != t.posted_tail;
+            }
+            flushed += pass.posted + pass.completed;
+            if (left) IOSleep(1);
+        }
+        if (flushed) __atomic_fetch_add(&eth_stop_flushed_, flushed, __ATOMIC_RELAXED);
+        if (left) __atomic_fetch_add(&eth_stop_flush_timeouts_, 1, __ATOMIC_RELAXED);
+    }
     IOLockLock(eth_lock_);
     IOSimpleLockLock(eth_fifo_lock_);
-    const bool idle = eth_tx_in_flight_ == 0;
+    const bool idle = eth_tx_pins_.idle();
     const bool stopped = idle && hca_->ethernet_ip_stop(queues);
+    if (stopped) {
+        // No pin is left, so no queue has an owner: the next engine chooses
+        // its own service model.
+        queues.tx_lanes = false;
+        __atomic_store_n(&eth_tx_lanes_, false, __ATOMIC_RELEASE);
+    }
     IOSimpleLockUnlock(eth_fifo_lock_);
+    // Packets the staging rings still held by reference, now that no
+    // spinlock is held.
+    hca_->ethernet_tx_orphans_free();
     IOLockUnlock(eth_lock_);
     // A producer that is still copying after half a second means uncertain
     // queue ownership; the caller must retain rather than guess.
@@ -1610,19 +1720,26 @@ int AppleProvider::ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5:
     uint16_t mtu = 0;
     bool tss = false;
     uint32_t maximum = 0;
-    IOSimpleLockLock(eth_fifo_lock_);
-    if (!eth_admitted_) {
-        IOSimpleLockUnlock(eth_fifo_lock_);
+    bool lanes = false;
+    // Under a pin, not the port's lock: a stop waits for the pin before it
+    // changes any of these, and a start writes them before it admits.
+    const unsigned shard = cx5::PinShards::here();
+    eth_tx_pins_.raise(shard);
+    if (!eth_admitted_.ordered()) {
+        eth_tx_pins_.lower(shard);
         return ENETDOWN;
     }
-    epoch = __atomic_load_n(&eth_epoch_, __ATOMIC_RELAXED);
+    epoch = __atomic_load_n(&eth_epoch_, __ATOMIC_SEQ_CST);
+    // Constant for this admission generation, which every later step
+    // revalidates by its epoch.
+    lanes = __atomic_load_n(&eth_tx_lanes_, __ATOMIC_RELAXED);
     queues_live = queues.tx_count;
     mtu = queues.ip_mtu;
     tss = queues.tss;
     const uint32_t limit = cx5::ethernet_ip_max_frame(mtu);
     // A segmented send is one superpacket, not one port-MTU frame.
     maximum = (frame.metadata.flags & cx5::ethernet_tx_lso) ? cx5::ethernet_superpacket_limit : limit;
-    IOSimpleLockUnlock(eth_fifo_lock_);
+    eth_tx_pins_.lower(shard);
     // A frame the system's VLAN interface tagged is a tag longer, and only that one.
     if (frame.length > maximum) {
         if (!cx5::ethernet_frame_vlan_fits(frame, maximum)) return EMSGSIZE;
@@ -1645,10 +1762,96 @@ int AppleProvider::ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5:
     uint32_t index = 0;
     unsigned txq = 0;
     if (queues_live > 1 && hashed && hash) txq = unsigned(hash % queues_live);
+    // Constant for the admission generation, like the count above.
+    if (queues_live > 1 && hashed && hash && queues.spare0 && queues.channel_tx && queues.rx_workers > 1) {
+        const unsigned spared = Hca::EthernetQueues::spared_queue(hash, queues_live, queues.rx_workers);
+        if (spared && spared < queues_live) txq = spared;
+    } else if (queues_live > 1 && hashed && hash && __atomic_load_n(&eth_tx_flow_spread_, __ATOMIC_ACQUIRE))
+        txq = ethernet_tx_flow_queue(hash, queues_live, epoch);
+    if (lanes && __atomic_load_n(&eth_tx_single_copy_, __ATOMIC_ACQUIRE) && ethernet_tx_pin(&epoch)) {
+        const int taken = ethernet_tx_post_single(queues, txq, frame, limit, maximum, bytes);
+        ethernet_tx_unpin();
+        if (taken >= 0) return taken;
+    }
+    // A large send that found its queue taken is staged. Where it can say
+    // where its payload lies, what is staged is that and the packet, not a
+    // copy: the queue's owner posts it as the sender would have.
+    cx5::EthernetTxReference ref;
+    struct Held {
+        Hca *hca;
+        bool armed;
+        uint8_t generation;
+        ~Held() {
+            if (armed) hca->ethernet_tx_unhold(generation, Hca::held_unpublished);
+        }
+    } held{hca_, false, 0};
+    const bool wants_reference = lanes && (frame.metadata.flags & cx5::ethernet_tx_lso) && frame.pieces && frame.keep &&
+                                 frame.cookie && frame.read && queues.tx_direct_key &&
+                                 __atomic_load_n(&eth_tx_no_copy_, __ATOMIC_RELAXED);
+    // Why a send that could have been staged by reference was not: 0 too
+    // long, 1 no pin, 2 headers unread, 3 request not describable, 4 over
+    // the MTU, 5 one segment or headers that do not fit, 6 no addresses, 7 too many pieces.
+    unsigned why = 0;
+    if (wants_reference && frame.length <= cx5::ethernet_superpacket_limit && frame.length <= maximum) {
+        why = 1;
+        if (ethernet_tx_pin(&epoch)) {
+            // The addresses are looked up and the hold counted inside one
+            // pinned section, as a direct post does.
+            const uint16_t have = uint16_t(frame.length < sizeof ref.headers ? frame.length : sizeof ref.headers);
+            cx5::EthernetTxMetadata metadata = frame.metadata;
+            uint16_t blocks = 0, header = 0;
+            uint32_t payload = 0;
+            if (frame.read(frame.context, 0, ref.headers, have) != have) {
+                why = 2;
+            } else if (!cx5::ethernet_tx_metadata_prepare(ref.headers, uint16_t(frame.length), metadata)) {
+                why = 3;
+            } else if (!cx5::ethernet_lso_within_mtu(
+                           metadata, uint16_t(frame.length),
+                           limit + (metadata.l2 > cx5::ethernet_l2_header_bytes ? cx5::ethernet_vlan_tag_bytes : 0))) {
+                why = 4;
+            } else if (!cx5::ethernet_lso_gather_shape(metadata, ref.headers, have, uint16_t(frame.length), 1, blocks,
+                                                       header, payload)) {
+                why = 5;
+            } else {
+                const size_t count =
+                    frame.pieces(frame.context, header, payload, ref.pieces, cx5::ethernet_gather_pieces_now);
+                if (!count) {
+                    why = 6;
+                } else if (!cx5::ethernet_lso_gather_shape(metadata, ref.headers, have, uint16_t(frame.length),
+                                                           unsigned(count), blocks, header, payload)) {
+                    why = 7;
+                } else {
+                    ref.cookie = frame.cookie;
+                    ref.metadata = metadata;
+                    ref.bytes = uint16_t(frame.length);
+                    ref.headers_bytes = have;
+                    ref.count = uint8_t(count);
+                    ref.generation = hca_->ethernet_tx_hold(Hca::held_staged);
+                    held.armed = true;
+                    held.generation = ref.generation;
+                }
+            }
+            ethernet_tx_unpin();
+        }
+    }
+    const bool by_reference = held.armed;
+    if (wants_reference && !by_reference) {
+        // 5 is, in practice, a frame marked for segmentation whose payload
+        // is one segment or less: an ordinary frame, not a large send.
+        if (why != 5) __atomic_fetch_add(&eth_no_copy_staged_, 1, __ATOMIC_RELAXED);
+#if REALMLX5_DEBUG
+        __atomic_fetch_add(&eth_no_copy_staged_why_[why & 7], 1, __ATOMIC_RELAXED);
+#endif
+    }
+    const uint32_t stage_bytes = by_reference ? uint32_t(sizeof ref) : frame.length;
     Hca::TxQueue *queue = nullptr;
     bool live = false, reserved = false;
     cx5::EthernetTxQueue::ReserveResult reserve_result = cx5::EthernetTxQueue::ReserveResult::inconsistent;
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    const uint32_t wait_us = ethernet_tx_wait();
+    const uint32_t poll_us = lanes ? __atomic_load_n(&eth_tx_poll_us_, __ATOMIC_ACQUIRE) : 0;
+    uint32_t polled_us = 0;
+    bool pressed = false, waited = false;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
         IOSimpleLockLock(eth_fifo_lock_);
         // Revalidate the exact generation and topology on every attempt.
         if (!eth_admitted_ || __atomic_load_n(&eth_epoch_, __ATOMIC_RELAXED) != epoch || !queues_live ||
@@ -1659,11 +1862,13 @@ int AppleProvider::ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5:
         Hca::TxQueue &lane = queues.tx_at(txq);
         live = __atomic_load_n(&lane.live, __ATOMIC_RELAXED) && !__atomic_load_n(&lane.fault, __ATOMIC_RELAXED);
         if (live) {
-            reserve_result = lane.ring.reserve_exact(index, frame.length);
+            IOSimpleLockLock(eth_txq_lock_[txq]);
+            reserve_result = lane.ring.reserve_exact(index, stage_bytes);
+            IOSimpleLockUnlock(eth_txq_lock_[txq]);
             reserved = reserve_result == cx5::EthernetTxQueue::ReserveResult::ok;
         }
         if (reserved) {
-            ++eth_tx_in_flight_;
+            eth_tx_pins_.raise(shard);
             queue = &lane;
             // Recovered means the second reservation succeeded; a later copy
             // or publication failure does not undo that observation.
@@ -1674,10 +1879,43 @@ int AppleProvider::ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5:
         if (reserved) break;
         const bool genuine_full = reserve_result == cx5::EthernetTxQueue::ReserveResult::descriptor_full ||
                                   reserve_result == cx5::EthernetTxQueue::ReserveResult::super_full;
-        if (attempt == 0 && genuine_full) {
+        if (!pressed && genuine_full) {
+            pressed = true;
             __atomic_fetch_add(&eth_pressure_attempts_, 1, __ATOMIC_RELAXED);
-            (void)ethernet_tx_service(queues, nullptr, &epoch);
+            if (lanes) {
+                // Only this frame's queue: its completions, then its posts.
+                if (ethernet_tx_pin(&epoch)) {
+                    EthernetTxPass pass;
+                    ethernet_tx_lane_run(queues, txq, pass, true);
+                    ethernet_tx_unpin();
+                    if (pass.posted) ethernet_tx_wake(txq);
+                }
+            } else {
+                (void)ethernet_tx_service(queues, nullptr, &epoch);
+            }
             continue;
+        }
+        // Still no room after taking what had completed: the queue is as
+        // full as the card lets it be. Tell the sender to stop the only way
+        // a pushed interface allows, by not returning yet.
+        if (genuine_full && polled_us < poll_us) {
+            if (!polled_us) __atomic_fetch_add(&eth_poll_stays_, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&eth_poll_passes_, 1, __ATOMIC_RELAXED);
+            IODelay(ethernet_tx_poll_step_us);
+            polled_us += ethernet_tx_poll_step_us;
+            if (ethernet_tx_pin(&epoch)) {
+                EthernetTxPass pass;
+                ethernet_tx_lane_run(queues, txq, pass, true);
+                ethernet_tx_unpin();
+                if (pass.posted) ethernet_tx_wake(txq);
+            }
+            // Not one of the three tries.
+            --attempt;
+            continue;
+        }
+        if (!waited && genuine_full && wait_us) {
+            waited = true;
+            if (ethernet_tx_wait_room(queues, txq, epoch, stage_bytes, wait_us)) continue;
         }
         break;
     }
@@ -1695,9 +1933,19 @@ int AppleProvider::ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5:
     // pins the backing object: stop drains reservations before releasing it.
     uint8_t *slot = queue->ring.slot(index);
     const uint32_t capacity = queue->ring.slot_capacity(index);
-    const cx5::EthernetFrameResult flattened = frame.length > cx5::ethernet_max_wire_frame
-                                                   ? cx5::ethernet_flatten_superpacket(slot, capacity, frame, length)
-                                                   : cx5::ethernet_flatten_frame(slot, capacity, frame, length);
+    cx5::EthernetFrameResult flattened = cx5::EthernetFrameResult::ok;
+    if (by_reference) {
+        if (slot && capacity >= sizeof ref) {
+            memcpy(slot, &ref, sizeof ref);
+            length = uint16_t(sizeof ref);
+        } else {
+            flattened = cx5::EthernetFrameResult::long_frame;
+        }
+    } else {
+        flattened = frame.length > cx5::ethernet_max_wire_frame
+                        ? cx5::ethernet_flatten_superpacket(slot, capacity, frame, length)
+                        : cx5::ethernet_flatten_frame(slot, capacity, frame, length);
+    }
     // The stack only sets these flags because the interface advertised the
     // matching offload, so it expects the checksum to be finished before the
     // frame reaches the wire. Describe the request against the bytes we just
@@ -1707,7 +1955,13 @@ int AppleProvider::ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5:
     cx5::EthernetTxMetadata metadata = frame.metadata;
     const bool asked = metadata.invalid || metadata.flags || metadata.mss || metadata.family || metadata.protocol;
     bool describable = true;
-    if (asked) {
+    if (by_reference) {
+        // Described already, against the frame's own headers; the slot is
+        // marked as holding a reference and nothing else.
+        __atomic_fetch_add(&eth_offload_requested_, 1, __ATOMIC_RELAXED);
+        metadata = cx5::EthernetTxMetadata{};
+        metadata.flags = cx5::ethernet_tx_by_reference;
+    } else if (asked) {
         __atomic_fetch_add(&eth_offload_requested_, 1, __ATOMIC_RELAXED);
         describable =
             flattened == cx5::EthernetFrameResult::ok && cx5::ethernet_tx_metadata_prepare(slot, length, metadata);
@@ -1725,22 +1979,373 @@ int AppleProvider::ethernet_try_transmit(Hca::EthernetQueues &queues, const cx5:
     live = eth_admitted_ && __atomic_load_n(&eth_epoch_, __ATOMIC_RELAXED) == epoch && queues.tx_count == queues_live &&
            queues.ip_mtu == mtu && queues.tss == tss && __atomic_load_n(&queue->live, __ATOMIC_RELAXED) &&
            !__atomic_load_n(&queue->fault, __ATOMIC_RELAXED);
+    // The queue's ring under the queue's own lock: its owner takes staged
+    // frames from it without the port's lock.
+    IOSimpleLockLock(eth_txq_lock_[txq]);
     const bool published = live && flattened == cx5::EthernetFrameResult::ok && length <= maximum && describable &&
                            queue->ring.publish(index, length, metadata);
     // A failed read, a withdrawn admission or a stop that cleared the FIFO
     // resolves the reservation as discarded, so it never leaves a hole ahead
     // of the other frames. The in-flight pin is released only after cancel.
     if (!published) queue->ring.cancel(index);
-    if (eth_tx_in_flight_) --eth_tx_in_flight_;
+    IOSimpleLockUnlock(eth_txq_lock_[txq]);
+    // With lanes the reservation's pin is kept for the service pass below.
+    const bool pinned = published && lanes;
+    if (!pinned) eth_tx_pins_.lower();
     if (!published && asked) __atomic_fetch_add(&eth_offload_refused_, 1, __ATOMIC_RELAXED);
     IOSimpleLockUnlock(eth_fifo_lock_);
     if (!published) return live ? EMSGSIZE : ENETDOWN;
-    bytes = length;
+    if (by_reference) {
+        // The ring has the packet now; its owner or a stop releases it.
+        held.armed = false;
+        frame.keep(frame.context);
+        __atomic_fetch_add(&eth_no_copy_referenced_, 1, __ATOMIC_RELAXED);
+    }
+    bytes = by_reference ? uint16_t(frame.length) : length;
     __atomic_fetch_add(&eth_enqueued_, 1, __ATOMIC_RELAXED);
+    if (pinned) {
+        // Post from the sending thread, as far as this queue has room: take
+        // its completions, then move what is staged (this frame last) to the
+        // card. Another owner of the queue does the same for this frame.
+        // Or leave it to the queue's own thread, where there is one that
+        // took it. The pin is held across the call.
+        if (eth_tx_handoff_ && eth_tx_handoff_(eth_tx_handoff_context_, txq)) {
+            ethernet_tx_unpin();
+            return 0;
+        }
+        EthernetTxPass pass;
+        ethernet_tx_lane_run(queues, txq, pass, true);
+        ethernet_tx_unpin();
+        if (pass.posted) ethernet_tx_wake(txq);
+        if (pass.deferred) __atomic_store_n(&eth_lane_deferred_flag_, true, __ATOMIC_RELEASE);
+        return 0;
+    }
     // Opportunistic kick. If the verbs lock is busy the frame stays queued and
     // the next 1 ms tick sends it; it is never discarded for contention.
     (void)ethernet_tx_service(queues);
     return 0;
+}
+
+// The send queue of a flow, by its hash. A flow seen for the first time, or
+// again after a pause, takes the next queue in turn; while it sends it keeps
+// that queue. Two flows whose hashes meet in the table share by the plain
+// hash, as every flow did before.
+unsigned AppleProvider::ethernet_tx_flow_queue(uint32_t hash, unsigned queues_live, uint64_t epoch) {
+    if (queues_live < 2 || queues_live > 255) return queues_live ? hash % queues_live : 0;
+    uint64_t &slot = eth_tx_flow_[hash & (eth_tx_flows - 1)];
+    // About two thirds of a second a step on this hardware's 24 MHz clock.
+    const uint32_t now = uint32_t(mach_absolute_time() >> 24) & 0xffffff;
+    const uint16_t tag = uint16_t(hash >> 16);
+    uint64_t entry = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const unsigned queue = unsigned((entry >> 8) & 0xff);
+        const bool valid = (entry & 0xff) == 1 && uint8_t(entry >> 16) == uint8_t(epoch) && queue < queues_live;
+        const uint32_t stamp = uint32_t(entry >> 40);
+        if (valid && uint16_t(entry >> 24) == tag) {
+            // Written once a step, not once a frame.
+            if (stamp != now) {
+                const uint64_t fresh = (entry & 0xffffffffffull) | (uint64_t(now) << 40);
+                (void)__atomic_compare_exchange_n(&slot, &entry, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            }
+            return queue;
+        }
+        if (valid && ((now - stamp) & 0xffffff) < 2) {
+            __atomic_fetch_add(&eth_tx_flow_shared_, 1, __ATOMIC_RELAXED);
+            return hash % queues_live;
+        }
+        const unsigned next = __atomic_fetch_add(&eth_tx_flow_next_, 1, __ATOMIC_RELAXED) % queues_live;
+        const uint64_t fresh = (uint64_t(now) << 40) | (uint64_t(tag) << 24) | (uint64_t(uint8_t(epoch)) << 16) |
+                               (uint64_t(next) << 8) | 1;
+        if (__atomic_compare_exchange_n(&slot, &entry, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_fetch_add(&eth_tx_flow_given_, 1, __ATOMIC_RELAXED);
+            return next;
+        }
+    }
+}
+
+// One frame from the stack's buffers into the card's and onto the wire, by a
+// sender holding a pin. Only when the queue is this thread's to service,
+// nothing is staged or being staged on it (so no earlier frame is passed)
+// and the card has room; otherwise -1 and the caller stages the frame.
+int AppleProvider::ethernet_tx_post_single(Hca::EthernetQueues &queues, unsigned index,
+                                           const cx5::EthernetFrameSource &frame, uint32_t limit, uint32_t maximum,
+                                           uint16_t &bytes) {
+    if (index >= queues.tx_count || quiescing_ || !hca_->transport.ready()) return -1;
+    Hca::TxQueue &t = queues.tx_at(index);
+    uint8_t expected = 0;
+    if (!__atomic_compare_exchange_n(&t.busy, &expected, uint8_t(1), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        return -1;
+    int result = -1;
+    uint32_t completed = 0, drained = 0;
+    // What completed sends held is released after the queue is let go:
+    // freeing a packet is long next to a post, and others want the queue.
+    void *freed[Hca::TxQueue::slots];
+    unsigned freed_count = 0;
+    (void)hca_->ethernet_tx_poll_lane(queues, index, &completed, freed, &freed_count);
+    // What is staged goes first, in order; then this frame can follow it
+    // with one copy, if nobody is in the middle of staging another.
+    bool blocked = false;
+    drained = ethernet_tx_lane_post_staged(queues, index, blocked);
+    IOSimpleLockLock(eth_txq_lock_[index]);
+    const bool clear = __atomic_load_n(&t.live, __ATOMIC_RELAXED) && !__atomic_load_n(&t.fault, __ATOMIC_RELAXED) &&
+                       !t.ring.reserved() && t.posted_head - t.posted_tail < Hca::EthernetQueues::tx_slots;
+    IOSimpleLockUnlock(eth_txq_lock_[index]);
+    uint8_t *slot = clear ? hca_->ethernet_ip_tx_buffer_lane(queues, index) : nullptr;
+    const bool super = frame.length > cx5::ethernet_max_wire_frame;
+    const uint32_t capacity = super ? cx5::ethernet_superpacket_limit : cx5::ethernet_frame_limit;
+    if (clear && (frame.metadata.flags & cx5::ethernet_tx_lso) && frame.pieces && frame.keep && frame.cookie &&
+        frame.read && frame.length <= capacity && frame.length <= maximum && queues.tx_direct_key &&
+        __atomic_load_n(&eth_tx_no_copy_, __ATOMIC_RELAXED)) {
+        // The card reads the payload where the stack left it. Whatever
+        // stops that here leaves the frame untouched for the copy below.
+        uint8_t headers[cx5::ethernet_gather_header_bytes];
+        const uint16_t have = uint16_t(frame.length < sizeof headers ? frame.length : sizeof headers);
+        cx5::EthernetTxMetadata metadata = frame.metadata;
+        cx5::EthernetTxPiece pieces[cx5::ethernet_gather_pieces];
+        uint16_t blocks = 0, header = 0;
+        uint32_t payload = 0;
+        if (frame.read(frame.context, 0, headers, have) == have &&
+            cx5::ethernet_tx_metadata_prepare(headers, uint16_t(frame.length), metadata) &&
+            cx5::ethernet_lso_within_mtu(
+                metadata, uint16_t(frame.length),
+                limit + (metadata.l2 > cx5::ethernet_l2_header_bytes ? cx5::ethernet_vlan_tag_bytes : 0)) &&
+            cx5::ethernet_lso_gather_shape(metadata, headers, have, uint16_t(frame.length), 1, blocks, header,
+                                           payload)) {
+            const size_t count = frame.pieces(frame.context, header, payload, pieces, cx5::ethernet_gather_pieces_now);
+            if (!count) {
+                __atomic_fetch_add(&eth_no_copy_unplaced_, 1, __ATOMIC_RELAXED);
+            } else if (hca_->ethernet_ip_tx_post_gather_lane(queues, index, uint16_t(frame.length), metadata, headers,
+                                                             have, pieces, unsigned(count), frame.cookie)) {
+                frame.keep(frame.context);
+                bytes = uint16_t(frame.length);
+                result = 0;
+                __atomic_fetch_add(&eth_offload_requested_, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&eth_enqueued_, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&eth_direct_posts_, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&eth_no_copy_posts_, 1, __ATOMIC_RELAXED);
+            } else {
+                __atomic_fetch_add(&eth_no_copy_refused_, 1, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    const bool still =
+        result < 0 && __atomic_load_n(&t.live, __ATOMIC_RELAXED) && !__atomic_load_n(&t.fault, __ATOMIC_RELAXED);
+    if (still && slot && capacity <= Hca::EthernetQueues::tx_stride) {
+        // A frame that reaches the queue from here on is staged behind this
+        // one: its sender cannot post while this thread has the queue.
+        uint16_t length = 0;
+        const cx5::EthernetFrameResult flattened =
+            super ? cx5::ethernet_flatten_superpacket(slot, capacity, frame, length)
+                  : cx5::ethernet_flatten_frame(slot, capacity, frame, length);
+        cx5::EthernetTxMetadata metadata = frame.metadata;
+        const bool asked = metadata.invalid || metadata.flags || metadata.mss || metadata.family || metadata.protocol;
+        bool describable = true;
+        if (asked) {
+            __atomic_fetch_add(&eth_offload_requested_, 1, __ATOMIC_RELAXED);
+            describable =
+                flattened == cx5::EthernetFrameResult::ok && cx5::ethernet_tx_metadata_prepare(slot, length, metadata);
+            if (describable && (metadata.flags & cx5::ethernet_tx_lso))
+                describable = cx5::ethernet_lso_within_mtu(
+                    metadata, length,
+                    limit + (metadata.l2 > cx5::ethernet_l2_header_bytes ? cx5::ethernet_vlan_tag_bytes : 0));
+        }
+        if (flattened != cx5::EthernetFrameResult::ok || length > maximum || !describable) {
+            // Nothing was posted: the slot's bytes are overwritten by the
+            // next frame.
+            if (asked) __atomic_fetch_add(&eth_offload_refused_, 1, __ATOMIC_RELAXED);
+            result = EMSGSIZE;
+        } else if (!hca_->ethernet_ip_tx_post_lane(queues, index, length, metadata)) {
+            result = ENETDOWN;
+        } else {
+            bytes = length;
+            result = 0;
+            __atomic_fetch_add(&eth_enqueued_, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&eth_direct_posts_, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&eth_single_copy_posts_, 1, __ATOMIC_RELAXED);
+        }
+    }
+    __atomic_store_n(&t.busy, uint8_t(0), __ATOMIC_SEQ_CST);
+    for (unsigned i = 0; i < freed_count; ++i)
+        if (hca_->ethernet_tx_held_release) hca_->ethernet_tx_held_release(freed[i]);
+    if (drained) __atomic_fetch_add(&eth_direct_posts_, drained, __ATOMIC_RELAXED);
+    if (blocked) __atomic_fetch_add(&eth_dma_blocked_, 1, __ATOMIC_RELAXED);
+    if (completed) __atomic_fetch_add(&eth_direct_completions_, completed, __ATOMIC_RELAXED);
+    if (completed || drained) ethernet_tx_wake(index);
+    // Someone staged a frame or wanted the queue meanwhile: serve it.
+    if (__atomic_load_n(&t.kick, __ATOMIC_SEQ_CST)) {
+        EthernetTxPass pass;
+        ethernet_tx_lane_run(queues, index, pass, true);
+        if (pass.posted) ethernet_tx_wake(index);
+        if (pass.deferred) __atomic_store_n(&eth_lane_deferred_flag_, true, __ATOMIC_RELEASE);
+    }
+    return result;
+}
+
+bool AppleProvider::ethernet_tx_pin(const uint64_t *expected_epoch) {
+    if (!eth_fifo_lock_) return false;
+    // No lock: the count goes up first and admission is read after it. A
+    // stop clears admission first and reads the count after it, so one of
+    // the two sees the other, and a stop waits for every pin it sees.
+    const unsigned shard = cx5::PinShards::here();
+    eth_tx_pins_.raise(shard);
+    const bool ok = eth_admitted_.ordered() && __atomic_load_n(&eth_tx_lanes_, __ATOMIC_SEQ_CST) &&
+                    (!expected_epoch || __atomic_load_n(&eth_epoch_, __ATOMIC_SEQ_CST) == *expected_epoch);
+    if (!ok) eth_tx_pins_.lower(shard);
+    return ok;
+}
+
+void AppleProvider::ethernet_tx_unpin() {
+    eth_tx_pins_.lower();
+}
+
+// For the owner of a send queue (its busy flag): move staged frames to the
+// card, oldest first, as far as the card has room. Returns how many.
+uint32_t AppleProvider::ethernet_tx_lane_post_staged(Hca::EthernetQueues &queues, unsigned index, bool &blocked) {
+    uint32_t posted = 0;
+    for (; posted < Hca::EthernetQueues::tx_slots; ++posted) {
+        uint16_t bytes = 0;
+        bool full = false;
+        IOSimpleLockLock(eth_txq_lock_[index]);
+        const uint8_t *frame = hca_->ethernet_ip_tx_ready_lane(queues, index, bytes, &full);
+        IOSimpleLockUnlock(eth_txq_lock_[index]);
+        blocked = blocked || full;
+        if (!frame || !bytes) break;
+        // The staged frame stays where it is until this owner pops it:
+        // producers only append, and a stop waits for the pin.
+        if (queues.tx_at(index).ring.head_metadata().flags & cx5::ethernet_tx_by_reference) {
+            // A frame staged by reference: its payload is still the
+            // stack's, and the card reads it there.
+            if (hca_->ethernet_ip_tx_post_reference_lane(queues, index, frame, bytes) < 0) break;
+        } else {
+            uint8_t *slot = hca_->ethernet_ip_tx_buffer_lane(queues, index);
+            if (!slot) break;
+            memcpy(slot, frame, bytes);
+            if (!hca_->ethernet_ip_tx_post_lane(queues, index, bytes)) break;
+        }
+        IOSimpleLockLock(eth_txq_lock_[index]);
+        hca_->ethernet_ip_tx_retire_lane(queues, index);
+        IOSimpleLockUnlock(eth_txq_lock_[index]);
+    }
+    return posted;
+}
+
+// One send queue, by whoever gets its busy flag; the caller holds a pin.
+// Completions first, then up to eight staged frames to the card. Nothing
+// here waits: a queue that is owned is left to its owner, who is told
+// (kick) to look again.
+void AppleProvider::ethernet_tx_lane_run(Hca::EthernetQueues &queues, unsigned index, EthernetTxPass &pass,
+                                         bool sender) {
+    if (index >= queues.tx_count) return;
+    Hca::TxQueue &t = queues.tx_at(index);
+    constexpr unsigned rounds = 8;
+    for (unsigned round = 0;; ++round) {
+        uint8_t expected = 0;
+        if (!__atomic_compare_exchange_n(&t.busy, &expected, uint8_t(1), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            // Ask the owner for another pass, then try once more: it may
+            // have read the request word just before this wrote it, in which
+            // case it has let go by now and the queue is ours.
+            __atomic_store_n(&t.kick, uint8_t(1), __ATOMIC_SEQ_CST);
+            expected = 0;
+            if (!__atomic_compare_exchange_n(&t.busy, &expected, uint8_t(1), false, __ATOMIC_SEQ_CST,
+                                             __ATOMIC_SEQ_CST)) {
+                __atomic_fetch_add(&eth_lane_busy_, 1, __ATOMIC_RELAXED);
+                return;
+            }
+        }
+        // Everything asked for up to here is covered by this pass.
+        __atomic_store_n(&t.kick, uint8_t(0), __ATOMIC_SEQ_CST);
+        bool blocked = false;
+        uint32_t completed = 0, posted = 0;
+        void *freed[Hca::TxQueue::slots];
+        unsigned freed_count = 0;
+        if (!quiescing_ && hca_->transport.ready()) {
+            (void)hca_->ethernet_tx_poll_lane(queues, index, &completed, freed, &freed_count);
+            posted = ethernet_tx_lane_post_staged(queues, index, blocked);
+        }
+        __atomic_store_n(&t.busy, uint8_t(0), __ATOMIC_SEQ_CST);
+        for (unsigned i = 0; i < freed_count; ++i)
+            if (hca_->ethernet_tx_held_release) hca_->ethernet_tx_held_release(freed[i]);
+        pass.completed += completed;
+        pass.posted += posted;
+        if (sender) {
+            if (posted) __atomic_fetch_add(&eth_direct_posts_, posted, __ATOMIC_RELAXED);
+            if (completed) __atomic_fetch_add(&eth_direct_completions_, completed, __ATOMIC_RELAXED);
+        }
+        if (blocked) __atomic_fetch_add(&eth_dma_blocked_, 1, __ATOMIC_RELAXED);
+        if (!__atomic_load_n(&t.kick, __ATOMIC_SEQ_CST)) return;
+        if (round + 1 == rounds) {
+            // Senders keep arriving on this queue; do not serve them for
+            // ever on this thread. The caller arranges a later pass.
+            pass.deferred = true;
+            __atomic_fetch_add(&eth_lane_deferred_, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        __atomic_fetch_add(&eth_lane_again_, 1, __ATOMIC_RELAXED);
+    }
+}
+
+bool AppleProvider::ethernet_tx_lane_group(Hca::EthernetQueues &queues, unsigned group, unsigned groups,
+                                           EthernetTxPass &pass, const uint64_t *expected_epoch) {
+    if (!hca_ || !groups || group >= groups || !ethernet_tx_pin(expected_epoch)) return false;
+    const uint32_t before_completed = pass.completed, before_posted = pass.posted;
+    uint32_t wake = 0;
+    // The pin keeps the topology: tx_count changes only with admission closed
+    // and no pin left.
+    for (unsigned index = group; index < queues.tx_count; index += groups) {
+        const uint32_t posted = pass.posted;
+        ethernet_tx_lane_run(queues, index, pass, false);
+        if (pass.posted != posted) wake |= 1u << index;
+    }
+    ethernet_tx_unpin();
+    for (unsigned index = 0; wake; ++index, wake >>= 1)
+        if (wake & 1) ethernet_tx_wake(index);
+    return pass.completed != before_completed || pass.posted != before_posted;
+}
+
+// Sleep until the queue has room for `bytes`, the engine changes, or the
+// time is up. True: try the reservation again (it revalidates everything).
+bool AppleProvider::ethernet_tx_wait_room(Hca::EthernetQueues &queues, unsigned index, uint64_t epoch, uint32_t bytes,
+                                          uint32_t microseconds) {
+    if (!eth_wait_lock_ || index >= Hca::EthernetQueues::ethernet_tx_queues_max) return false;
+    __atomic_fetch_add(&eth_tx_waits_, 1, __ATOMIC_RELAXED);
+    IOLockLock(eth_wait_lock_);
+    // Announce first, look second: whoever frees room pops first and reads
+    // this count second, so one of the two sees the other.
+    __atomic_fetch_add(&eth_tx_waiters_[index], 1, __ATOMIC_SEQ_CST);
+    IOSimpleLockLock(eth_fifo_lock_);
+    const bool same =
+        eth_admitted_ && __atomic_load_n(&eth_epoch_, __ATOMIC_RELAXED) == epoch && index < queues.tx_count;
+    const bool room = same && queues.tx_at(index).ring.room_for(bytes);
+    IOSimpleLockUnlock(eth_fifo_lock_);
+    if (same && !room) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(microseconds, kMicrosecondScale, &deadline);
+        if (IOLockSleepDeadline(eth_wait_lock_, &eth_tx_waiters_[index], deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            __atomic_fetch_add(&eth_tx_wait_timeouts_, 1, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_add(&eth_tx_wait_wakes_, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&eth_tx_wait_wakes_, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_sub(&eth_tx_waiters_[index], 1, __ATOMIC_SEQ_CST);
+    IOLockUnlock(eth_wait_lock_);
+    return true;
+}
+
+void AppleProvider::ethernet_tx_wake(unsigned index) {
+    if (!eth_wait_lock_ || index >= Hca::EthernetQueues::ethernet_tx_queues_max ||
+        !__atomic_load_n(&eth_tx_waiters_[index], __ATOMIC_SEQ_CST))
+        return;
+    // Through the lock: a sender that has announced itself but is not yet
+    // asleep holds it until it is.
+    IOLockLock(eth_wait_lock_);
+    IOLockWakeup(eth_wait_lock_, &eth_tx_waiters_[index], false);
+    IOLockUnlock(eth_wait_lock_);
+}
+
+void AppleProvider::ethernet_tx_wake_all() {
+    for (unsigned index = 0; index < Hca::EthernetQueues::ethernet_tx_queues_max; ++index)
+        ethernet_tx_wake(index);
 }
 
 bool AppleProvider::ethernet_rx_service(Hca::EthernetQueues &queues) {
@@ -1756,6 +2361,14 @@ bool AppleProvider::ethernet_rx_service(Hca::EthernetQueues &queues) {
 bool AppleProvider::ethernet_tx_service(Hca::EthernetQueues &queues, bool *deferred, const uint64_t *expected_epoch) {
     if (deferred) *deferred = false;
     if (!hca_ || !eth_lock_ || !eth_fifo_lock_ || !eth_admitted_) return false;
+    if (__atomic_load_n(&eth_tx_lanes_, __ATOMIC_ACQUIRE)) {
+        // Every queue, each under its own flag; the pin inside decides
+        // whether this engine really runs lanes.
+        EthernetTxPass pass;
+        const bool serviced = ethernet_tx_lane_group(queues, 0, 1, pass, expected_epoch);
+        if (deferred) *deferred = pass.deferred;
+        return serviced;
+    }
     if (!IOLockTryLock(eth_lock_)) {
         __atomic_fetch_add(&eth_deferred_ethernet_, 1, __ATOMIC_RELAXED);
         if (deferred) *deferred = true;
@@ -1763,8 +2376,11 @@ bool AppleProvider::ethernet_tx_service(Hca::EthernetQueues &queues, bool *defer
     }
     // Re-check admission under the lock: stop withdraws it before it takes
     // this lock, so a service that was preempted on the way in cannot touch a
-    // queue that is already stopping or being destroyed.
-    if (!eth_admitted_ || (expected_epoch && __atomic_load_n(&eth_epoch_, __ATOMIC_RELAXED) != *expected_epoch)) {
+    // queue that is already stopping or being destroyed. The same for the
+    // service model: an engine with lanes started since the test above must
+    // not be serviced from here.
+    if (!eth_admitted_ || __atomic_load_n(&eth_tx_lanes_, __ATOMIC_ACQUIRE) ||
+        (expected_epoch && __atomic_load_n(&eth_epoch_, __ATOMIC_RELAXED) != *expected_epoch)) {
         IOLockUnlock(eth_lock_);
         return false;
     }
@@ -1781,6 +2397,7 @@ bool AppleProvider::ethernet_tx_service(Hca::EthernetQueues &queues, bool *defer
     }
     bool serviced = false;
     bool dma_blocked = false;
+    uint32_t popped = 0; // one bit per send queue that gave staging room back
     if (!quiescing_ && hca_->transport.ready()) {
         // Completions retire the outstanding frame and confirm its bytes. The
         // poll only reads the CQ, so it runs under the FIFO spinlock as well:
@@ -1800,13 +2417,18 @@ bool AppleProvider::ethernet_tx_service(Hca::EthernetQueues &queues, bool *defer
             IOSimpleLockUnlock(eth_fifo_lock_);
             dma_blocked = dma_blocked || blocked;
             if (!frame || !bytes) break;
-            uint8_t *slot = hca_->ethernet_ip_tx_buffer(queues);
-            if (!slot) break;
-            memcpy(slot, frame, bytes);
-            if (!hca_->ethernet_ip_tx_post(queues, bytes)) break;
+            if (queues.tx_at(queues.tx_active).ring.head_metadata().flags & cx5::ethernet_tx_by_reference) {
+                if (hca_->ethernet_ip_tx_post_reference_lane(queues, queues.tx_active, frame, bytes) < 0) break;
+            } else {
+                uint8_t *slot = hca_->ethernet_ip_tx_buffer(queues);
+                if (!slot) break;
+                memcpy(slot, frame, bytes);
+                if (!hca_->ethernet_ip_tx_post(queues, bytes)) break;
+            }
             IOSimpleLockLock(eth_fifo_lock_);
             hca_->ethernet_ip_tx_retire(queues);
             IOSimpleLockUnlock(eth_fifo_lock_);
+            if (queues.tx_active < 32) popped |= 1u << queues.tx_active;
             serviced = true;
         }
     }
@@ -1815,6 +2437,8 @@ bool AppleProvider::ethernet_tx_service(Hca::EthernetQueues &queues, bool *defer
     if (dma_blocked) __atomic_fetch_add(&eth_dma_blocked_, 1, __ATOMIC_RELAXED);
     IOLockUnlock(lock_);
     IOLockUnlock(eth_lock_);
+    for (unsigned index = 0; popped; ++index, popped >>= 1)
+        if (popped & 1) ethernet_tx_wake(index);
     return serviced;
 }
 
@@ -1840,8 +2464,8 @@ bool AppleProvider::ethernet_try_take_confirmed(Hca::EthernetQueues &queues, uin
     uint64_t done_packets = 0, done_bytes = 0;
     for (unsigned index = 0; index < queues.tx_count; ++index) {
         const auto &t = queues.tx_at(index);
-        done_packets += t.done_packets;
-        done_bytes += t.done_bytes;
+        done_packets += __atomic_load_n(&t.done_packets, __ATOMIC_RELAXED);
+        done_bytes += __atomic_load_n(&t.done_bytes, __ATOMIC_RELAXED);
     }
     // A recreated queue restarts its confirmed counters at zero; treat that
     // as a new baseline instead of underflowing the delta.
@@ -1922,8 +2546,11 @@ uint32_t AppleProvider::ethernet_tx_pending(Hca::EthernetQueues &queues) {
         return 0;
     }
     uint32_t pending = 0;
-    for (unsigned index = 0; index < queues.tx_count; ++index)
+    for (unsigned index = 0; index < queues.tx_count; ++index) {
+        IOSimpleLockLock(eth_txq_lock_[index]);
         pending += queues.tx_at(index).ring.count();
+        IOSimpleLockUnlock(eth_txq_lock_[index]);
+    }
     IOSimpleLockUnlock(eth_fifo_lock_);
     return pending;
 }
@@ -1983,6 +2610,29 @@ AppleProvider::EthernetCounters AppleProvider::ethernet_counters() const {
     counters.dma_blocked = __atomic_load_n(&eth_dma_blocked_, __ATOMIC_RELAXED);
     counters.offload_requested = __atomic_load_n(&eth_offload_requested_, __ATOMIC_RELAXED);
     counters.offload_refused = __atomic_load_n(&eth_offload_refused_, __ATOMIC_RELAXED);
+    counters.direct_posts = __atomic_load_n(&eth_direct_posts_, __ATOMIC_RELAXED);
+    counters.direct_completions = __atomic_load_n(&eth_direct_completions_, __ATOMIC_RELAXED);
+    counters.lane_busy = __atomic_load_n(&eth_lane_busy_, __ATOMIC_RELAXED);
+    counters.lane_again = __atomic_load_n(&eth_lane_again_, __ATOMIC_RELAXED);
+    counters.single_copy_posts = __atomic_load_n(&eth_single_copy_posts_, __ATOMIC_RELAXED);
+    counters.no_copy_posts = __atomic_load_n(&eth_no_copy_posts_, __ATOMIC_RELAXED);
+    counters.no_copy_unplaced = __atomic_load_n(&eth_no_copy_unplaced_, __ATOMIC_RELAXED);
+    counters.no_copy_refused = __atomic_load_n(&eth_no_copy_refused_, __ATOMIC_RELAXED);
+    counters.no_copy_staged = __atomic_load_n(&eth_no_copy_staged_, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < 8; ++i)
+        counters.no_copy_staged_why[i] = __atomic_load_n(&eth_no_copy_staged_why_[i], __ATOMIC_RELAXED);
+    counters.no_copy_referenced = __atomic_load_n(&eth_no_copy_referenced_, __ATOMIC_RELAXED);
+    counters.no_copy_held = hca_ ? __atomic_load_n(&hca_->ethernet_tx_held_now, __ATOMIC_RELAXED) : 0;
+    counters.flows_given = __atomic_load_n(&eth_tx_flow_given_, __ATOMIC_RELAXED);
+    counters.flows_shared = __atomic_load_n(&eth_tx_flow_shared_, __ATOMIC_RELAXED);
+    counters.poll_stays = __atomic_load_n(&eth_poll_stays_, __ATOMIC_RELAXED);
+    counters.poll_passes = __atomic_load_n(&eth_poll_passes_, __ATOMIC_RELAXED);
+    counters.stop_flushed = __atomic_load_n(&eth_stop_flushed_, __ATOMIC_RELAXED);
+    counters.stop_flush_timeouts = __atomic_load_n(&eth_stop_flush_timeouts_, __ATOMIC_RELAXED);
+    counters.lane_deferred = __atomic_load_n(&eth_lane_deferred_, __ATOMIC_RELAXED);
+    counters.waits = __atomic_load_n(&eth_tx_waits_, __ATOMIC_RELAXED);
+    counters.wait_wakes = __atomic_load_n(&eth_tx_wait_wakes_, __ATOMIC_RELAXED);
+    counters.wait_timeouts = __atomic_load_n(&eth_tx_wait_timeouts_, __ATOMIC_RELAXED);
     return counters;
 }
 
@@ -2438,6 +3088,19 @@ AppleProvider::SampleStatus AppleProvider::try_sample_pcie(Hca::PcieCounters &co
     return SampleStatus::ok;
 }
 
+int AppleProvider::commands_enter(bool wait) {
+    if (!command_lock_) return -1;
+    if (wait) {
+        IOLockLock(command_lock_);
+        return 1;
+    }
+    if (IOLockTryLock(command_lock_)) return 1;
+    __atomic_fetch_add(&sampler_command_busy_, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+void AppleProvider::commands_leave() {
+    if (command_lock_) IOLockUnlock(command_lock_);
+}
 AppleProvider::SampleStatus AppleProvider::try_sample_wire(uint64_t counters[Hca::port_counter_count]) {
     for (unsigned i = 0; i < Hca::port_counter_count; ++i)
         counters[i] = 0;
@@ -2499,6 +3162,125 @@ bool AppleProvider::try_gid_status(GidStatus &status) {
     IOLockUnlock(lock_);
     return true;
 }
+// Every queue pair held, for `realmlx5 rdma qp`: at most `room` records
+// written, `total` how many there are. False when the verbs lock is busy.
+bool AppleProvider::try_qp_report(realmlx5_qp_report *out, size_t room, uint32_t &total) {
+    // Slow-sampler path only, as try_gid_status.
+    if (!lock_ || !IOLockTryLock(lock_)) return false;
+    total = 0;
+    for (auto *node = qps_; node; node = node->next) {
+        const HardwareQP &qp = node->hardware;
+        if (total++ >= room) continue;
+        realmlx5_qp_report &r = out[total - 1];
+        memset(&r, 0, sizeof(r));
+        // A DC target has no number until it is ready to receive.
+        r.qpn = qp.object.live ? qp.object.id : 0;
+        r.remote_qpn = node->connection.remote_qpn;
+        r.pid = qp.owner_pid;
+        memcpy(r.name, qp.owner_name, sizeof(r.name));
+        r.type = uint8_t(node->dct || qp.dc == 2 ? REALMLX5_QP_DC_TARGET
+                         : qp.dc                 ? REALMLX5_QP_DC_INITIATOR
+                         : qp.xrc == 2           ? REALMLX5_QP_XRC_TARGET
+                         : qp.xrc                ? REALMLX5_QP_XRC_INITIATOR
+                         : qp.datagram           ? REALMLX5_QP_UD
+                         : qp.uc                 ? REALMLX5_QP_UC
+                                                 : REALMLX5_QP_RC);
+        r.state = uint8_t(qp.state);
+        r.direct = qp.user_posted;
+        r.out_bytes = qp.moved_out;
+        r.in_bytes = qp.moved_in;
+        r.requests = qp.moved_requests;
+        // One its owner posts to: the counts its owner keeps, read as they
+        // stand. They are that process's word, and only shown.
+        if (qp.user_posted && qp.object.live && qp.buffer.cpu && qp.layout.map_bytes) {
+            realmlx5_qp_counts counts;
+            memcpy(&counts, qp.buffer.cpu + qp.layout.dbr_offset + REALMLX5_QP_COUNTS_OFFSET, sizeof(counts));
+            r.out_bytes = counts.out_bytes;
+            r.in_bytes = counts.in_bytes;
+            r.requests = counts.requests;
+        }
+    }
+    IOLockUnlock(lock_);
+    return true;
+}
+// Every holder of the device and what it has made, for `realmlx5 rdma
+// procs`: at most `room` records, `total` how many there are. False when
+// the verbs lock is busy.
+bool AppleProvider::try_holder_report(realmlx5_holder_report *out, size_t room, uint32_t &total) {
+    if (!lock_ || !IOLockTryLock(lock_)) return false;
+    total = 0;
+    // The kernel's own first, kept only if it turns out to hold something;
+    // then the contexts, in the order of their list.
+    const Context *of[REALMLX5_HOLDER_REPORT_MAX] = {};
+    if (room) memset(out, 0, sizeof(*out));
+    size_t rows = room ? 1 : 0;
+    for (auto *context = contexts_; context; context = context->next) {
+        if (rows >= room || rows >= REALMLX5_HOLDER_REPORT_MAX) {
+            ++total;
+            continue;
+        }
+        realmlx5_holder_report &r = out[rows];
+        memset(&r, 0, sizeof(r));
+        r.pid = context->owner_pid;
+        memcpy(r.name, context->owner_name, sizeof(r.name));
+        of[rows++] = context;
+    }
+    // The record a context's things are counted in: the kernel's for none,
+    // and for a context past the room.
+    const auto row = [&](const Context *context) -> realmlx5_holder_report * {
+        if (!rows) return nullptr;
+        for (size_t i = 1; context && i < rows; ++i)
+            if (of[i] == context) return &out[i];
+        return context ? nullptr : &out[0];
+    };
+    bool kernel = false;
+    const auto count = [&](const Context *context, uint32_t realmlx5_holder_report::*field) {
+        if (auto *r = row(context)) {
+            ++(r->*field);
+            if (!context) kernel = true;
+        }
+    };
+    for (auto *pd = pds_; pd; pd = pd->next)
+        count(pd->context, &realmlx5_holder_report::pds);
+    for (auto *cq = cqs_; cq; cq = cq->next)
+        count(cq->context, &realmlx5_holder_report::cqs);
+    for (auto *qp = qps_; qp; qp = qp->next)
+        if (qp->pd) count(qp->pd->context, &realmlx5_holder_report::qps);
+    for (auto *srq = srqs_; srq; srq = srq->next)
+        if (srq->pd) count(srq->pd->context, &realmlx5_holder_report::srqs);
+    for (auto *mr = mrs_; mr; mr = mr->next) {
+        const Context *context = mr->pd ? mr->pd->context : nullptr;
+        count(context, &realmlx5_holder_report::mrs);
+        if (auto *r = row(context)) {
+            r->registered_bytes += mr->length;
+            r->pinned_bytes += mr->counted;
+        }
+    }
+    // The kernel's record goes when it holds nothing: the rest move up.
+    if (rows && !kernel) {
+        memmove(out, out + 1, (rows - 1) * sizeof(*out));
+        --rows;
+    }
+    // Command channels, each with the registrations made on it.
+    for (unsigned i = 0; i < user_channel_limit; ++i) {
+        const UserChannel &channel = user_channels_[i];
+        if (!channel.open) continue;
+        if (rows >= room) {
+            ++total;
+            continue;
+        }
+        realmlx5_holder_report &r = out[rows++];
+        memset(&r, 0, sizeof(r));
+        r.pid = channel.opener_pid;
+        r.channel = 1;
+        memcpy(r.name, channel.opener_name, sizeof(r.name));
+        for (unsigned m = 0; channel.memory && m < user_memory_limit; ++m)
+            if (channel.memory[m].object.live) ++r.mrs;
+    }
+    total += uint32_t(rows);
+    IOLockUnlock(lock_);
+    return true;
+}
 void AppleProvider::dispatch_port_event(bool active) {
     // ib_dispatch_event copies 24 bytes and reads the event at +0x10;
     // its cache task reads the element's port at +8.
@@ -2535,6 +3317,49 @@ unsigned AppleProvider::holders() {
         if (channel.open && channel.connections) ++count;
     return count;
 }
+// The data calls a process makes through the family in a loop: posts, polls
+// and arms. Counted from before the provider's lock is asked for, so that the
+// driver can wait for them at a removal.
+static int32_t data_calls;
+namespace {
+struct DataCall {
+    DataCall() { __atomic_add_fetch(&data_calls, 1, __ATOMIC_ACQ_REL); }
+    ~DataCall() { __atomic_sub_fetch(&data_calls, 1, __ATOMIC_ACQ_REL); }
+};
+} // namespace
+// When a device goes, the family ends each process's objects on it without
+// waiting for a call that process has in flight, and it does so as soon as
+// the termination reaches its user clients, which is before willTerminate.
+// Seen in a virtual machine guest with a function taken from it during a
+// transfer (2026-12-31): a poll came back to a completion queue the family
+// had freed meanwhile and the family faulted on it; and, once polls were
+// refused first, the process's own destroy calls after the error met the
+// family's close and the kernel stopped on the family's lock. So when the
+// driver hears of its own termination (terminate, requestTerminate), before
+// the family does, it refuses the data calls and then waits for the
+// processes to act on that: until none has the device open any more, then
+// until no data call is in flight, and a moment for the last close to
+// return. A process that stops at the first error and closes is out of the
+// family by then. One that holds the device open and still makes calls
+// after errors is not covered. The wait is bounded: one second for an open
+// device, which is also what an idle process that never closes costs.
+void AppleProvider::refuse_data_calls() {
+    __atomic_store_n(&data_refused_, true, __ATOMIC_RELEASE);
+    bool open = true;
+    for (unsigned waited = 0; waited < 1000 && open; ++waited) {
+        {
+            Guard guard(this);
+            open = contexts_ != nullptr;
+        }
+        if (open) IOSleep(1);
+    }
+    unsigned quiet = 0;
+    for (unsigned waited = 0; waited < 250 && quiet < 5; ++waited) {
+        quiet = __atomic_load_n(&data_calls, __ATOMIC_ACQUIRE) ? 0 : quiet + 1;
+        IOSleep(1);
+    }
+    if (!open) IOSleep(10);
+}
 void AppleProvider::quiesce() {
     // Stop the Ethernet software path before the RDMA clients are quiesced: no
     // new output() is admitted and the timer skips both service halves. The
@@ -2552,16 +3377,31 @@ void AppleProvider::quiesce() {
     }
     if (eth_fifo_lock_) {
         IOSimpleLockLock(eth_fifo_lock_);
-        eth_admitted_ = false;
+        eth_admitted_.set_ordered(false);
         __atomic_add_fetch(&eth_epoch_, 1, __ATOMIC_RELAXED);
         IOSimpleLockUnlock(eth_fifo_lock_);
     } else {
-        eth_admitted_ = false;
+        eth_admitted_.set_ordered(false);
         __atomic_add_fetch(&eth_epoch_, 1, __ATOMIC_RELAXED);
     }
     for (auto *cq = cqs_; cq; cq = cq->next)
         if (cq->hardware.buffer.cpu && cq->hardware.observer)
             realmlx5_cq_set_live(cq->hardware.buffer.cpu, cq->hardware.log_entries, 0);
+    ethernet_tx_wake_all();
+    // In the original model a send service holds this lock, so it is out by
+    // now. A lane owner does not: wait for the ones that were let in before
+    // admission closed, so that none rings a doorbell after this returns
+    // (the device may be powered down or gone next). They take no lock this
+    // thread holds and each is bounded by eight frames.
+    if (__atomic_load_n(&eth_tx_lanes_, __ATOMIC_ACQUIRE) && eth_fifo_lock_) {
+        for (unsigned attempt = 0; attempt < 500; ++attempt) {
+            IOSimpleLockLock(eth_fifo_lock_);
+            const bool idle = eth_tx_pins_.idle();
+            IOSimpleLockUnlock(eth_fifo_lock_);
+            if (idle) break;
+            IOSleep(1);
+        }
+    }
 }
 bool AppleProvider::dispose() {
     if (!device_) return true;
@@ -2904,6 +3744,11 @@ AppleProvider::UserStatus AppleProvider::user_port_admin(uint64_t token, const u
         if (!ready()) return user_failed;
         hca = hca_;
     }
+    // The port is its host's, not a virtual function's, to change. Seen on
+    // the card: firmware answers a virtual function's write of pause,
+    // speed or the port's state with success and changes nothing, so the
+    // one asking is told here, not left believing it.
+    if (changes && cx5::pci_device_virtual(hca->transport.device_id())) return user_refused;
     hca->transport.last = {};
     if (hca->port_admin(in, in_bytes, out, out_bytes)) return user_ok;
     if (hca->transport.last.completed != 1 || !hca->transport.last.firmware_status) return user_failed;
@@ -3370,6 +4215,9 @@ AppleProvider::UserStatus AppleProvider::user_open(uint64_t &token, bool privile
         channel.holders = 1;
         channel.connections = 1;
         channel.opener = current_task();
+        channel.opener_pid = proc_selfpid();
+        proc_selfname(channel.opener_name, int(sizeof(channel.opener_name)));
+        channel.opener_name[sizeof(channel.opener_name) - 1] = 0;
         channel.generation = ++user_generation_ & 0xffffff;
         if (!channel.generation) channel.generation = ++user_generation_ & 0xffffff;
         token = (uint64_t(channel.generation) << 8) | (i + 1);
@@ -3507,18 +4355,20 @@ AppleProvider::UserStatus AppleProvider::user_icm_alloc(uint64_t token, uint32_t
         uint64_t start[Hca::icm_kinds];
         uint32_t blocks[Hca::icm_kinds];
         if (!hca_->icm_query(start, blocks)) return user_failed;
-        if (blocks[kind] < 64) return user_refused;
+        // A kind the device does not have (pattern memory before steering
+        // format 1) is refused, with nothing asked of firmware.
+        if (!blocks[kind]) return user_refused;
         if (icm_bits_[kind] && icm_blocks_[kind] != blocks[kind]) {
-            IOFreeData(icm_bits_[kind], icm_blocks_[kind] / 8);
+            IOFreeData(icm_bits_[kind], Hca::icm_map_bytes(icm_blocks_[kind]));
             icm_bits_[kind] = nullptr;
             icm_blocks_[kind] = 0;
         }
         if (!icm_bits_[kind]) {
-            icm_bits_[kind] = static_cast<uint64_t *>(IOMallocZeroData(blocks[kind] / 8));
+            icm_bits_[kind] = static_cast<uint64_t *>(IOMallocZeroData(Hca::icm_map_bytes(blocks[kind])));
             if (!icm_bits_[kind]) return user_full;
             icm_blocks_[kind] = blocks[kind];
         } else
-            memset(icm_bits_[kind], 0, blocks[kind] / 8);
+            memset(icm_bits_[kind], 0, Hca::icm_map_bytes(blocks[kind]));
         if (!hca_->icm_attach(kind, start[kind], blocks[kind], icm_bits_[kind])) return user_failed;
     }
     hca_->transport.last = {};
@@ -3989,6 +4839,9 @@ int AppleProvider::alloc_context(void *core, void *udata) {
     auto *node = new Context{};
     if (!node) return -ENOMEM;
     node->task = current_task();
+    node->owner_pid = proc_selfpid();
+    proc_selfname(node->owner_name, int(sizeof(node->owner_name)));
+    node->owner_name[sizeof(node->owner_name) - 1] = 0;
     node->mapping_quota = new CQMappingQuota(context_mapping_limit);
     if (!node->mapping_quota) {
         delete node;
@@ -4363,6 +5216,14 @@ int AppleProvider::destroy_cq(void *core, void *) {
     p->forget(node);
     return 0;
 }
+// Who a queue pair is made for: the calling process when it comes with a
+// process's bytes, the kernel otherwise.
+static void qp_owned(HardwareQP &qp, bool process) {
+    if (!process) return;
+    qp.owner_pid = proc_selfpid();
+    proc_selfname(qp.owner_name, int(sizeof(qp.owner_name)));
+    qp.owner_name[sizeof(qp.owner_name) - 1] = 0;
+}
 int AppleProvider::create_qp(void *core, void *attr, void *udata) {
     auto *p = owner(read<void *>(core, 0));
     CommandGuard command(p);
@@ -4384,6 +5245,8 @@ int AppleProvider::create_qp(void *core, void *attr, void *udata) {
         if (count(p->qps_) >= resource_limit) return -ENOMEM;
         auto *node = new QP{};
         if (!node) return -ENOMEM;
+        // Made by the core for the domain: the process whose call this is.
+        qp_owned(node->hardware, true);
         node->xrcd = xrcd;
         ++xrcd->references;
         node->next = p->qps_;
@@ -4428,6 +5291,7 @@ int AppleProvider::create_qp(void *core, void *attr, void *udata) {
             return -ENOMEM;
         auto *node = new QP{};
         if (!node) return -ENOMEM;
+        qp_owned(node->hardware, udata != nullptr);
         node->pd = pd;
         ++pd->references;
         node->next = p->qps_;
@@ -4512,6 +5376,7 @@ int AppleProvider::create_qp(void *core, void *attr, void *udata) {
         return -ENOMEM;
     auto *node = new QP{};
     if (!node) return -ENOMEM;
+    qp_owned(node->hardware, udata != nullptr);
     node->pd = pd;
     ++pd->references;
     node->next = p->qps_;
@@ -5122,8 +5987,10 @@ int AppleProvider::destroy_qp(void *core, void *) {
 // post to directly). Stops at the first request that is refused and
 // reports it in `bad`.
 int AppleProvider::post_send(void *core, const AppleSendWR *wr, const AppleSendWR **bad) {
+    DataCall call;
     if (bad) *bad = wr;
     auto *p = owner(read<void *>(core, 0));
+    if (p && __atomic_load_n(&p->data_refused_, __ATOMIC_ACQUIRE)) return -EIO;
     Guard guard(p);
     auto *node = p ? p->qp_cores_.find(core) : nullptr;
     if (!node || !bad || !p->ready()) return -EINVAL;
@@ -5160,14 +6027,22 @@ int AppleProvider::post_send(void *core, const AppleSendWR *wr, const AppleSendW
             *bad = item;
             return result;
         }
+        // What its owner asked it to move, for `realmlx5 rdma qp`.
+        uint64_t bytes = request.inline_bytes;
+        for (unsigned i = 0; i < request.sge_count; ++i)
+            bytes += request.sge[i].length;
+        (request.opcode == cx5::wqe_read ? node->hardware.moved_in : node->hardware.moved_out) += bytes;
+        ++node->hardware.moved_requests;
     }
     *bad = nullptr;
     return 0;
 }
 // Verbs: receives posted through the kernel, with the same stopping rule.
 int AppleProvider::post_recv(void *core, const AppleRecvWR *wr, const AppleRecvWR **bad) {
+    DataCall call;
     if (bad) *bad = wr;
     auto *p = owner(read<void *>(core, 0));
+    if (p && __atomic_load_n(&p->data_refused_, __ATOMIC_ACQUIRE)) return -EIO;
     Guard guard(p);
     auto *node = p ? p->qp_cores_.find(core) : nullptr;
     if (!node || !bad || !p->ready()) return -EINVAL;
@@ -5202,16 +6077,20 @@ int AppleProvider::post_recv(void *core, const AppleRecvWR *wr, const AppleRecvW
     return 0;
 }
 int AppleProvider::poll_cq(void *core, int maximum, AppleWC *completions) {
+    DataCall call;
     auto *p = owner(read<void *>(core, 0));
+    if (p && __atomic_load_n(&p->data_refused_, __ATOMIC_ACQUIRE)) return -EIO;
     Guard guard(p);
     auto *node = p ? p->cq_cores_.find(core) : nullptr;
     return node && p->ready() ? apple_poll_cq(*p->hca_, node->hardware, maximum, completions) : -EINVAL;
 }
 int AppleProvider::notify_cq(void *core, int flags) {
+    DataCall call;
     // 1: the next solicited completion; 2: the next completion. The core
     // discards this result, so the userspace provider refuses what cannot work.
     auto *p = core ? owner(read<void *>(core, 0)) : nullptr;
     if (!p || !p->events_lock_) return -EINVAL;
+    if (p && __atomic_load_n(&p->data_refused_, __ATOMIC_ACQUIRE)) return -EIO;
     int result = -EOPNOTSUPP; // not a queue created for events
     IOLockLock(p->events_lock_);
     if (!p->completion_closed_)
@@ -5746,6 +6625,11 @@ int AppleProvider::register_mr(void *core, uint64_t start, uint64_t length, uint
         // only there until wanted, and pinned memory wants it now. As much
         // of it as the region needs is given up (it comes back on a fault)
         // and the registration tried again.
+        // First what costs least to lose: the mappings kept for sends.
+        if ((made == kIOReturnNoMemory || made == kIOReturnNoResources) && !node->hardware.needs_retention() &&
+            p->window_shed_ && p->window_shed_(p->window_shed_context_))
+            made = node->hardware.create(*p->hca_, static_cast<ib_ucontext *>(pd->context->core), pd->hardware.id,
+                                         start, length, iova, uint32_t(access));
         for (unsigned again = 0; again < 4 && (made == kIOReturnNoMemory || made == kIOReturnNoResources) &&
                                  !node->hardware.needs_retention();
              ++again) {

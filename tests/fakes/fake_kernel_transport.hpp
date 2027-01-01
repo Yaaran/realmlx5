@@ -38,6 +38,9 @@ struct Simulation {
     unsigned log_max_ra_req_qp = 4, log_max_ra_res_qp = 4;
     int32_t query_initial_pages_count = 2;
     uint64_t fail_buffer_allocate_bytes = 0;
+    // Allocations of that size let through first: a receive pool may be the
+    // same size as the buffer a test means to refuse.
+    unsigned fail_buffer_allocate_after = 0;
     uint32_t command_queue_high = 0, command_queue_low = 0;
     bool removed = false, timeout = false, bad_reclaim = false;
     bool reset_refused = false;
@@ -182,7 +185,7 @@ struct Simulation {
     bool refuse_address_list = false;
     bool refuse_local_loopback = false;
     unsigned local_loopback_writes = 0;
-    unsigned icm_rewrite_log = 20;
+    unsigned icm_rewrite_log = 20, icm_pattern_log = 0;
     unsigned port_group_reads = 0, module_reads = 0;
     uint8_t module_number = 1;
     bool module_absent = false, module_reads_enabled = false;
@@ -256,6 +259,7 @@ struct Simulation {
     };
     std::vector<RoceAddressWrite> roce_address_writes;
     bool eth_cqe_compression = false;
+    bool eth_cqe_compression_enhanced = false;
     unsigned eth_cqe_compression_timeout = 0, eth_cqe_compression_max = 0;
     // log_eq_size of every CREATE_EQ, plus a knob that refuses the nth
     // CREATE_EQ attempt (1-based, 0 disables) so a test can force the

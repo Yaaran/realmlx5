@@ -1,3 +1,4 @@
+#include "send_map.hpp"
 #include "cx5_ethernet_queue.hpp"
 #include "cx5_ethernet_frame.hpp"
 #include "cx5_verbs.hpp"
@@ -848,6 +849,34 @@ void tx_fifo_super_release() {
     CHECK(!queue.reserve(spare, ethernet_superpacket_limit));
     puts("PASS superpacket release: tail cancel immediate, non-tail cancel at the head, pop and clear return every "
          "slot");
+}
+
+// room_for() says what reserve_exact() would, and claims nothing.
+void tx_fifo_room_for() {
+    EthernetTxQueue queue;
+    using R = EthernetTxQueue::ReserveResult;
+    uint32_t index = 0;
+    CHECK(!queue.room_for(0) && !queue.room_for(ethernet_superpacket_limit + 1));
+    CHECK(queue.room_for(60) && queue.room_for(ethernet_superpacket_limit) && queue.reserved() == 0);
+    for (uint32_t slot = 0; slot < ethernet_tx_super_slots; ++slot) {
+        CHECK(queue.room_for(ethernet_superpacket_limit));
+        CHECK(queue.reserve_exact(index, ethernet_superpacket_limit) == R::ok);
+    }
+    // The large pool is booked, the descriptors are not.
+    CHECK(!queue.room_for(ethernet_superpacket_limit) && !queue.room_for(ethernet_frame_limit + 1));
+    CHECK(queue.reserve_exact(index, ethernet_superpacket_limit) == R::super_full);
+    CHECK(queue.room_for(ethernet_frame_limit) && queue.room_for(60));
+    for (uint32_t slot = ethernet_tx_super_slots; slot < ethernet_tx_queue_slots; ++slot)
+        CHECK(queue.room_for(60) && queue.reserve_exact(index, 60) == R::ok);
+    CHECK(!queue.room_for(60) && queue.reserve_exact(index, 60) == R::descriptor_full);
+    // Sending the oldest frame gives back a descriptor and its large slot.
+    CHECK(queue.publish(0, 60));
+    uint16_t bytes = 0;
+    CHECK(queue.head(bytes) && bytes == 60);
+    queue.pop();
+    CHECK(queue.room_for(60) && queue.room_for(ethernet_superpacket_limit));
+    queue.clear();
+    CHECK(queue.room_for(ethernet_superpacket_limit));
 }
 
 // reserve_exact() answers with the reason a claim failed: inconsistent for
@@ -2264,6 +2293,245 @@ void send_wqe_csum_refused() {
     CHECK(!memcmp(wqe, golden, ethernet_wqe_bytes));
 }
 
+// The mappings a send without a copy reads through: a page is mapped after
+// it was first asked for, found from then on, and unmapped only when no
+// sender can still be using it and every send posted before that is done.
+struct SendMapRig {
+    unsigned maps = 0, unmaps = 0, advances = 0;
+    uint32_t quiet = SendMap::all_quiet;
+    bool drained = true, map_ok = true;
+    static bool map(void *context, uint64_t physical, uint64_t &dma, void *&handle) {
+        auto *rig = static_cast<SendMapRig *>(context);
+        if (!rig->map_ok) return false;
+        ++rig->maps;
+        dma = 0x800000000ull + physical;
+        handle = new int(1);
+        return true;
+    }
+    static void unmap(void *context, void *handle) {
+        auto *live = static_cast<int *>(handle);
+        CHECK(*live == 1); // once
+        *live = 0;
+        delete live;
+        ++static_cast<SendMapRig *>(context)->unmaps;
+    }
+    static uint32_t quiet_now(void *context) { return static_cast<SendMapRig *>(context)->quiet; }
+    static uint32_t advance(void *context) { return static_cast<SendMapRig *>(context)->advances++; }
+    static bool is_drained(void *context, uint32_t) { return static_cast<SendMapRig *>(context)->drained; }
+};
+void send_map() {
+    SendMapRig rig;
+    auto *map = new SendMap;
+    map->bind(
+        {&rig, SendMapRig::map, SendMapRig::unmap, SendMapRig::quiet_now, SendMapRig::advance, SendMapRig::is_drained},
+        14);
+    const uint64_t page = 0x12340000ull; // 16 KiB pages
+    uint64_t dma = 0;
+    uint32_t now = 1;
+    // No limit yet: nothing is mapped or asked for.
+    CHECK(!map->lookup(page + 100, 1000, dma));
+    map->service(now);
+    CHECK(!rig.maps);
+    map->limit(4);
+    // Asked for, copied this time, mapped by the next pass, found after it.
+    CHECK(!map->lookup(page + 100, 1000, dma));
+    map->service(++now);
+    CHECK(rig.maps == 1 && map->live() == 1);
+    CHECK(map->lookup(page + 100, 1000, dma) && dma == 0x800000000ull + page + 100);
+    CHECK(map->lookup(page + 16383, 1, dma) && !map->lookup(page + 16383, 2, dma)); // not over the page's end
+    // Asked for many times between passes: mapped once.
+    for (unsigned i = 0; i < 5; ++i)
+        CHECK(!map->lookup(page + 0x4000, 64, dma));
+    map->service(++now);
+    CHECK(rig.maps == 2);
+    // The limit: the fifth page is kept out while the four are in use.
+    for (uint64_t n = 2; n < 5; ++n)
+        (void)map->lookup(page + n * 0x4000, 64, dma);
+    map->service(++now);
+    CHECK(map->live() == 4 && map->counters().kept_out == 1 && rig.maps == 4);
+    // A mapping that fails is asked for again and made when it can be.
+    map->limit(8);
+    rig.map_ok = false;
+    (void)map->lookup(page + 5 * 0x4000, 64, dma);
+    map->service(++now);
+    CHECK(map->counters().map_failed == 1 && map->live() == 4);
+    rig.map_ok = true;
+    (void)map->lookup(page + 5 * 0x4000, 64, dma);
+    map->service(++now);
+    CHECK(map->live() == 5);
+    // Unused for long enough, all but the one still in use are marked.
+    // Marked, they are found by nobody, and stay mapped until every group
+    // of senders has been seen with no one inside and the sends of the old
+    // generation are done.
+    for (uint32_t tick = 0; tick + 20 <= SendMap::idle_ticks; tick += 10) {
+        now += 10;
+        // Each pass of the keeper sets the time senders stamp with.
+        map->service(now);
+        CHECK(map->lookup(page, 1, dma));
+        CHECK(!rig.unmaps);
+    }
+    rig.quiet = 0x0000ffffu;
+    rig.drained = false;
+    now += 30;
+    map->service(now);                          // marks
+    CHECK(map->lookup(page, 1, dma));           // the one in use
+    CHECK(!map->lookup(page + 0x4000, 1, dma)); // a marked one
+    map->service(++now);
+    CHECK(!rig.unmaps && !rig.advances);
+    rig.quiet = 0xffff0000u; // the other half, at another moment: together, all
+    map->service(++now);
+    CHECK(rig.advances == 1 && !rig.unmaps);
+    map->service(++now);
+    CHECK(!rig.unmaps); // sends of the old generation outstanding
+    rig.drained = true;
+    map->service(++now);
+    CHECK(rig.unmaps == 4 && map->live() == 1 && map->lookup(page, 1, dma));
+    // The page asked for while it was marked is mapped again afterwards.
+    (void)map->lookup(page + 0x4000, 1, dma);
+    map->service(++now);
+    CHECK(map->live() == 2 && map->lookup(page + 0x4000, 1, dma));
+    // Senders that never all pass: the marked mappings come back unharmed.
+    rig.quiet = 1;
+    map->shed();
+    map->service(++now);
+    CHECK(!map->lookup(page, 1, dma));
+    now += SendMap::wait_ticks + 2;
+    map->service(now);
+    CHECK(map->counters().gave_up == 1 && rig.unmaps == 4 && map->lookup(page, 1, dma));
+    // Sends that never finish: the same.
+    rig.quiet = SendMap::all_quiet;
+    rig.drained = false;
+    map->shed();
+    map->service(++now);
+    map->service(++now);
+    CHECK(rig.advances == 2 && !map->lookup(page, 1, dma));
+    now += 2 * SendMap::wait_ticks + 2;
+    map->service(now);
+    CHECK(map->counters().gave_up == 2 && rig.unmaps == 4 && map->lookup(page, 1, dma));
+    // Emptied for memory someone else needs, and closed at the end.
+    rig.drained = true;
+    map->shed();
+    map->service(++now);
+    map->service(++now);
+    map->service(++now);
+    CHECK(!map->live() && rig.unmaps == 6);
+    (void)map->lookup(page, 1, dma);
+    map->service(++now);
+    CHECK(map->live() == 1);
+    map->close();
+    for (unsigned pass = 0; pass < 4; ++pass)
+        map->service(++now);
+    CHECK(!map->live() && rig.unmaps == rig.maps && !map->lookup(page, 1, dma));
+    (void)map->lookup(page, 1, dma);
+    map->service(++now);
+    CHECK(!map->live()); // closed: nothing more is mapped
+    delete map;
+    // A page asked for wakes the keeper: once between two of its runs, and
+    // not at all when there is no room to map anything.
+    static unsigned woken;
+    woken = 0;
+    SendMapRig second;
+    auto *eager = new SendMap;
+    SendMap::Ops ops{&second,
+                     SendMapRig::map,
+                     SendMapRig::unmap,
+                     SendMapRig::quiet_now,
+                     SendMapRig::advance,
+                     SendMapRig::is_drained};
+    ops.wanted = [](void *) {
+        ++woken;
+    };
+    eager->bind(ops, 14);
+    eager->limit(1);
+    uint64_t at = 0;
+    (void)eager->lookup(page, 1, at);
+    (void)eager->lookup(page + 0x4000, 1, at);
+    CHECK(woken == 1);
+    eager->service(1);
+    CHECK(eager->live() == 1);
+    (void)eager->lookup(page + 0x8000, 1, at);
+    CHECK(woken == 1); // full
+    eager->limit(4);
+    (void)eager->lookup(page + 0x8000, 1, at);
+    CHECK(woken == 2);
+    eager->close();
+    for (unsigned pass = 0; pass < 4; ++pass)
+        eager->service(2 + pass);
+    delete eager;
+}
+
+// A segmented send that leaves its payload in the stack's buffers. With one
+// piece it is byte for byte the work element of the copying encoder; with
+// several, the same header and one data segment a piece.
+void send_wqe_gather() {
+    uint8_t frame[ethernet_frame_limit], one[6 * ethernet_wqe_bytes], many[6 * ethernet_wqe_bytes];
+    OffloadSpec big;
+    big.payload = 8138;
+    const uint16_t n = build_offload_frame(frame, big);
+    CHECK(n == 8192);
+    const auto request = named(ethernet_tx_lso | ethernet_tx_csum_l4, 4, 6, 1460);
+    uint16_t blocks = 0, golden_blocks = 0, header = 0;
+    uint32_t payload = 0;
+    CHECK(ethernet_lso_gather_shape(request, frame, ethernet_gather_header_bytes, n, 1, blocks, header, payload));
+    CHECK(header == 54 && payload == 8138 && blocks == 2);
+    memset(one, 0x5a, sizeof one);
+    memset(many, 0xa5, sizeof many);
+    CHECK(encode_lso_frame(one, sizeof one, 7, 3, 0x55, 0x10000, request, frame, n, golden_blocks));
+    const EthernetTxPiece whole[] = {{0x10000 + 54, 8138}};
+    CHECK(encode_lso_gather(many, sizeof many, 7, 3, 0x55, request, frame, ethernet_gather_header_bytes, n, whole, 1,
+                            blocks));
+    // Seven 16-byte segments: the encoders differ only in how much of the
+    // last block past them they clear.
+    CHECK(blocks == golden_blocks && !memcmp(one, many, 7 * 16));
+    // Three pieces: two more data segments, the rest unchanged.
+    const EthernetTxPiece three[] = {{0x4000100, 4000}, {0x8000000, 4096}, {0xc000000, 42}};
+    memset(many, 0xa5, sizeof many);
+    CHECK(encode_lso_gather(many, sizeof many, 7, 3, 0x55, request, frame, ethernet_gather_header_bytes, n, three, 3,
+                            blocks));
+    CHECK(blocks == 3);
+    CHECK((read_be32(many + 4) & 0x3f) == 9 && !memcmp(one + 8, many + 8, 6 * 16 - 8));
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint8_t *data = many + (6 + i) * 16;
+        CHECK(read_be32(data) == three[i].bytes && read_be32(data + 4) == 0x55 &&
+              ((uint64_t(read_be32(data + 8)) << 32) | read_be32(data + 12)) == three[i].dma);
+    }
+    // Pieces that do not add up to the payload, an empty piece, too many
+    // pieces, a header buffer too short to hold the headers: refused.
+    const EthernetTxPiece shorter[] = {{0x4000100, 4000}, {0x8000000, 4096}};
+    CHECK(!encode_lso_gather(many, sizeof many, 7, 3, 0x55, request, frame, ethernet_gather_header_bytes, n, shorter, 2,
+                             blocks));
+    const EthernetTxPiece empty[] = {{0x4000100, 8138}, {0x8000000, 0}};
+    CHECK(!encode_lso_gather(many, sizeof many, 7, 3, 0x55, request, frame, ethernet_gather_header_bytes, n, empty, 2,
+                             blocks));
+    CHECK(!ethernet_lso_gather_shape(request, frame, ethernet_gather_header_bytes, n, ethernet_gather_pieces + 1,
+                                     blocks, header, payload));
+    CHECK(!ethernet_lso_gather_shape(request, frame, 40, n, 1, blocks, header, payload));
+    // The most pieces it takes still fit the blocks a queue has for a send.
+    CHECK(ethernet_lso_gather_shape(request, frame, ethernet_gather_header_bytes, n, ethernet_gather_pieces, blocks,
+                                    header, payload) &&
+          blocks <= ethernet_gather_max_blocks);
+    // A frame marked for segmentation whose payload is one segment: the
+    // same element as an ordinary send, with no segment size, the checksum
+    // request kept. One too short for that to pay is refused (and copied).
+    const auto jumbo = named(ethernet_tx_lso | ethernet_tx_csum_l4, 4, 6, 8948);
+    CHECK(ethernet_lso_gather_shape(jumbo, frame, ethernet_gather_header_bytes, n, 2, blocks, header, payload));
+    CHECK(header == 54 && payload == 8138 && blocks == 2);
+    const EthernetTxPiece two[] = {{0x4000100, 4096}, {0x8000000, 4042}};
+    memset(many, 0xa5, sizeof many);
+    CHECK(encode_lso_gather(many, sizeof many, 7, 3, 0x55, jumbo, frame, ethernet_gather_header_bytes, n, two, 2,
+                            blocks));
+    CHECK(blocks == 2 && (read_be32(many) & 0xff) == 0x0a && (read_be32(many + 4) & 0x3f) == 8);
+    CHECK(many[22] == 0 && many[23] == 0 && (many[20] & 0x80) && many[28] == 0 && many[29] == 54);
+    CHECK(read_be32(many + 6 * 16) == 4096 && read_be32(many + 7 * 16) == 4042);
+    OffloadSpec small;
+    small.payload = ethernet_gather_single_min - 1;
+    const uint16_t little = build_offload_frame(frame, small);
+    CHECK(!ethernet_lso_gather_shape(jumbo, frame, ethernet_gather_header_bytes, little, 1, blocks, header, payload));
+    small.payload = ethernet_gather_single_min;
+    const uint16_t enough = build_offload_frame(frame, small);
+    CHECK(ethernet_lso_gather_shape(jumbo, frame, ethernet_gather_header_bytes, enough, 1, blocks, header, payload));
+}
+
 // Stage 3 (LSO), encoder gate: every describable segmentation request is
 // refused by encode_send_frame_offload because no segmentation encoder exists
 // yet, and the refusal leaves the whole 64-byte WQE exactly as it found it.
@@ -3139,7 +3407,353 @@ static void vlan_receive() {
     }
     puts("PASS VLAN receive: the tag the device took off goes with the packet");
 }
+// Completion compression, at the decoder: a 16-entry ring, a device that
+// writes it and a consumer that takes at most `budget` packets a pass with
+// nothing but the block state carried between passes.
+struct CqeRing {
+    static constexpr unsigned log = 4;
+    uint8_t cq[16 * 64];
+    uint32_t consumer = 0, producer = 0, packets = 0;
+    uint16_t counter = 0; // next receive counter the device uses
+    EthernetCqeLayout layout;
+    EthernetCqeMiniFormat format;
+    EthernetCqeBlock block{};
+    unsigned blocks = 0, refused = 0, errors = 0;
+    struct Got {
+        uint32_t bytes, hash;
+        uint16_t counter, checksum;
+        uint8_t hash_type, opcode;
+        EthernetRxChecksum claim;
+    };
+    Got got[64];
+    // `start` ordinary completions are written and taken first, so the
+    // stream under test begins at that slot of lap 0.
+    CqeRing(EthernetCqeLayout l, EthernetCqeMiniFormat f, uint32_t start = 0) : layout(l), format(f) {
+        for (unsigned i = 0; i < 16; ++i) {
+            memset(cq + i * 64, 0, 64);
+            cq[i * 64 + 62] = 0xff;
+            cq[i * 64 + 63] = 0xf1;
+        }
+        for (uint32_t i = 0; i < start; ++i)
+            plain(1, 0);
+        CHECK(poll(64) && packets == start && consumer == start);
+        packets = 0;
+    }
+    uint8_t *slot(uint32_t index) { return cq + (index & 15u) * 64; }
+    // An ordinary receive completion with a hash and a good TCP/IPv4 verdict.
+    void plain(uint32_t bytes, uint32_t hash, uint8_t opcode = ethernet_cqe_resp_send) {
+        uint8_t *e = slot(producer);
+        memset(e, 0, 64);
+        e[12] = uint8_t(hash >> 24), e[13] = uint8_t(hash >> 16), e[14] = uint8_t(hash >> 8), e[15] = uint8_t(hash);
+        e[16] = 0x8a; // hash type
+        e[20] = 0x11, e[21] = 0x22;
+        e[28] = 0x06, e[29] = 0x48;
+        e[0x2C] = uint8_t(bytes >> 24), e[0x2D] = uint8_t(bytes >> 16), e[0x2E] = uint8_t(bytes >> 8);
+        e[0x2F] = uint8_t(bytes);
+        e[60] = uint8_t(counter >> 8), e[61] = uint8_t(counter);
+        e[62] = uint8_t(producer >> log);
+        // An enhanced CQ's owner bit is not read: give it the wrong phase.
+        e[63] = uint8_t((opcode << 4) | (((producer >> log) & 1) ^ (layout == EthernetCqeLayout::enhanced ? 1 : 0)));
+        ++producer;
+        ++counter;
+    }
+    void mini(uint8_t *m, unsigned k, uint32_t bytes) {
+        if (format == EthernetCqeMiniFormat::hash) {
+            m[0] = 0xbe, m[1] = 0xef, m[2] = uint8_t(counter >> 8), m[3] = uint8_t(counter + k);
+        } else {
+            m[0] = 0xc0, m[1] = uint8_t(k), m[2] = 0x77, m[3] = 0x77; // checksum, stride index
+        }
+        m[4] = uint8_t(bytes >> 24), m[5] = uint8_t(bytes >> 16), m[6] = uint8_t(bytes >> 8), m[7] = uint8_t(bytes);
+    }
+    // Basic layout: a title and its arrays; packet k is base + k bytes long.
+    void basic(unsigned n, uint32_t base, uint32_t count_field = 0) {
+        for (unsigned k = 0; k < n; ++k)
+            mini(slot(k < 8 ? producer + 1 : producer + (k & ~7u)) + (k & 7u) * 8, k, base + k);
+        const uint16_t first = counter;
+        const uint32_t at = producer;
+        plain(count_field ? count_field : n, 0x01020304);
+        slot(at)[63] |= 0x0c;
+        producer = at + n;
+        counter = uint16_t(first + n);
+    }
+    // Enhanced layout: one array of n at the producer.
+    void array(unsigned n, uint32_t base) {
+        uint8_t *e = slot(producer);
+        memset(e, 0, 62);
+        for (unsigned k = 0; k < n && k < 7; ++k)
+            mini(e + k * 8, k, base + k);
+        e[62] = uint8_t(producer >> log);
+        e[63] = uint8_t(((n - 1) << 4) | 0x0c);
+        producer += n;
+        counter = uint16_t(counter + n);
+    }
+    // One pass. False once the stream is refused or holds an error.
+    bool poll(unsigned budget) {
+        const bool enhanced = layout == EthernetCqeLayout::enhanced;
+        for (unsigned round = 0; round < budget; ++round) {
+            uint8_t *entry = slot(consumer);
+            uint8_t expanded[64];
+            uint32_t decode_consumer = consumer;
+            if (!block.left) {
+                if (!ethernet_cqe_slot_ready(entry, consumer, log, layout)) return true;
+                const uint8_t op_own = entry[63];
+                if (enhanced) decode_consumer = uint32_t(op_own & 1) << log;
+                if (ethernet_cqe_compressed(op_own)) {
+                    const bool begun =
+                        enhanced ? ethernet_cqe_enhanced_begin(
+                                       block, block.title_behind ? slot(consumer + 15) : nullptr, entry, 16, format)
+                                 : ethernet_cqe_block_begin(block, entry, slot(consumer + 1), 16, format);
+                    if (!begun) {
+                        ++refused;
+                        return false;
+                    }
+                    ++blocks;
+                }
+            }
+            const bool from_block = block.left != 0;
+            if (from_block) {
+                if (enhanced) {
+                    ethernet_cqe_enhanced_next(block, consumer, log, expanded);
+                    entry[62] = uint8_t(consumer >> log);
+                } else {
+                    ethernet_cqe_block_next(block, entry, consumer, log, expanded);
+                    entry[63] = uint8_t(0xf0 | ((consumer >> log) & 1));
+                }
+                entry = expanded;
+                decode_consumer = consumer;
+            }
+            EthernetCompletion c;
+            if (!decode_ethernet_cqe(entry, decode_consumer, log, c) || c.error || !c.receive) {
+                ++errors;
+                return false;
+            }
+            if (packets < 64)
+                got[packets] = {c.bytes,   u32(entry + 12), c.wqe_counter, u16(entry + 20),
+                                entry[16], c.opcode,        c.checksum()};
+            ++packets;
+            ++consumer;
+            block.title_behind = enhanced && !from_block;
+        }
+        return true;
+    }
+};
+
+void cqe_compression() {
+    // Which layout a request and the device's capabilities give.
+    CHECK(ethernet_cqe_layout_for(ethernet_cqe_request_off, true, true) == EthernetCqeLayout::none);
+    CHECK(ethernet_cqe_layout_for(ethernet_cqe_request_device, true, true) == EthernetCqeLayout::enhanced);
+    CHECK(ethernet_cqe_layout_for(ethernet_cqe_request_device, true, false) == EthernetCqeLayout::basic);
+    CHECK(ethernet_cqe_layout_for(ethernet_cqe_request_basic, true, true) == EthernetCqeLayout::basic);
+    CHECK(ethernet_cqe_layout_for(ethernet_cqe_request_device, false, true) == EthernetCqeLayout::none);
+    CHECK(ethernet_cqe_layout_for(ethernet_cqe_request_basic, false, false) == EthernetCqeLayout::none);
+    CHECK(ethernet_cqe_request_valid(0) && ethernet_cqe_request_valid(2) && !ethernet_cqe_request_valid(3));
+    CHECK(ethernet_cqe_compressed(0x2c) && !ethernet_cqe_compressed(0x28) && !ethernet_cqe_compressed(0x24));
+    { // Ready: the owner bit's phase, or the validity byte's lap.
+        uint8_t e[64] = {};
+        e[62] = 3, e[63] = 0x21;
+        CHECK(ethernet_cqe_slot_ready(e, 16, 4, EthernetCqeLayout::none));
+        CHECK(ethernet_cqe_slot_ready(e, 16, 4, EthernetCqeLayout::basic));
+        CHECK(!ethernet_cqe_slot_ready(e, 32, 4, EthernetCqeLayout::basic));
+        CHECK(!ethernet_cqe_slot_ready(e, 16, 4, EthernetCqeLayout::enhanced));
+        CHECK(ethernet_cqe_slot_ready(e, 48, 4, EthernetCqeLayout::enhanced));
+        CHECK(ethernet_cqe_slot_ready(e, (256u + 3u) << 4, 4, EthernetCqeLayout::enhanced));
+        CHECK(!ethernet_cqe_slot_ready(e, 64, 4, EthernetCqeLayout::enhanced));
+    }
+    // Basic layout, checksum minis. An ordinary completion, a block of 11
+    // (one full array and a partial one) that starts at slot 13 and so wraps
+    // the ring end inside its first array, an ordinary completion. Budgets
+    // of 1, 3, 5 and 64 give the same stream.
+    for (unsigned budget : {1u, 3u, 5u, 64u}) {
+        CqeRing r(EthernetCqeLayout::basic, EthernetCqeMiniFormat::checksum, 12);
+        r.counter = 12;
+        r.plain(900, 0xaabbccdd);
+        r.basic(11, 100); // title in slot 13; arrays in slots 14 and 5 (13 + 8)
+        unsigned passes = 0;
+        while (r.packets < 12 && passes < 64) {
+            CHECK(r.poll(budget));
+            ++passes;
+        }
+        // The slot after the block is not ready until the device writes it.
+        CHECK(r.poll(budget) && r.packets == 12 && r.consumer == 24);
+        r.plain(901, 0x55667788);
+        CHECK(r.poll(budget) && r.packets == 13 && r.consumer == 25 && r.blocks == 1 && !r.refused && !r.errors);
+        CHECK(budget >= 12 || passes > 1);
+        CHECK(r.got[0].bytes == 900 && r.got[0].hash == 0xaabbccdd && r.got[0].counter == 12);
+        for (unsigned k = 0; k < 11; ++k) {
+            const auto &g = r.got[1 + k];
+            CHECK(g.bytes == 100 + k && g.counter == 13 + k && g.checksum == (0xc000 | k) &&
+                  g.opcode == ethernet_cqe_resp_send && g.claim == EthernetRxChecksum::ipv4);
+            // The title's hash is its own packet's; the rest report none.
+            CHECK(g.hash == (k ? 0u : 0x01020304u) && g.hash_type == (k ? 0 : 0x8a));
+        }
+        CHECK(r.got[12].bytes == 901 && r.got[12].hash == 0x55667788 && r.got[12].counter == 24);
+        // Owner bytes left behind: lap 0's phase before the ring end, lap
+        // 1's after it, each INVALID until the device writes the slot again.
+        for (uint32_t c = 13; c < 16; ++c)
+            CHECK(r.slot(c)[63] == 0xf0);
+        for (uint32_t c = 16; c < 24; ++c)
+            CHECK(r.slot(c)[63] == 0xf1);
+    }
+    { // Basic layout, hash minis: every packet has its own hash and the
+        // title's hash type; the checksum field stays the title's.
+        CqeRing r(EthernetCqeLayout::basic, EthernetCqeMiniFormat::hash);
+        r.counter = 0x0100;
+        r.basic(9, 2000);
+        CHECK(r.poll(4) && r.block.left == 5 && r.poll(64) && r.packets == 9 && r.consumer == 9);
+        for (unsigned k = 0; k < 9; ++k) {
+            const auto &g = r.got[k];
+            CHECK(g.bytes == 2000 + k && g.counter == 0x0100 + k && g.hash == (0xbeef0100u | k) &&
+                  g.hash_type == 0x8a && g.checksum == 0x1122 && g.claim == EthernetRxChecksum::ipv4);
+        }
+    }
+    { // Basic layout refusals: a count of one, of none, above the limit.
+        for (uint32_t bad : {1u, 17u, 0x10000u}) {
+            CqeRing r(EthernetCqeLayout::basic, EthernetCqeMiniFormat::checksum);
+            r.basic(2, 100, bad);
+            CHECK(!r.poll(8) && r.refused == 1 && r.packets == 0 && r.consumer == 0 && r.block.left == 0);
+        }
+        EthernetCqeBlock b;
+        uint8_t e[64] = {};
+        CHECK(!ethernet_cqe_block_begin(b, nullptr, e, 8) && !ethernet_cqe_block_begin(b, e, nullptr, 8));
+    }
+    // Enhanced layout, checksum minis. A title at slot 10, an array of
+    // seven (slots 11..15 and 0, 1: across the ring end), an array of two
+    // with no title between, a new title and an array of one.
+    for (unsigned budget : {1u, 2u, 5u, 64u}) {
+        CqeRing r(EthernetCqeLayout::enhanced, EthernetCqeMiniFormat::checksum, 10);
+        r.counter = 0xfffa; // the 16-bit receive counter wraps inside the arrays
+        r.plain(900, 0xaabbccdd);
+        r.array(7, 100);
+        r.array(2, 300);
+        unsigned passes = 0;
+        while (r.packets < 10 && passes < 64) {
+            CHECK(r.poll(budget));
+            ++passes;
+        }
+        CHECK(r.poll(budget) && r.packets == 10 && r.consumer == 20 && r.blocks == 2);
+        r.plain(901, 0x55667788);
+        r.array(1, 500);
+        CHECK(r.poll(1) && r.poll(budget) && r.poll(budget));
+        CHECK(r.packets == 12 && r.consumer == 22 && r.blocks == 3 && !r.refused && !r.errors);
+        CHECK(r.got[0].bytes == 900 && r.got[0].hash == 0xaabbccdd && r.got[0].counter == 0xfffa);
+        for (unsigned k = 0; k < 9; ++k) {
+            const auto &g = r.got[1 + k];
+            CHECK(g.bytes == (k < 7 ? 100 + k : 300 + k - 7) && g.counter == uint16_t(0xfffb + k) &&
+                  g.checksum == (0xc000 | (k < 7 ? k : k - 7)) && g.hash == 0 && g.hash_type == 0 &&
+                  g.opcode == ethernet_cqe_resp_send && g.claim == EthernetRxChecksum::ipv4);
+        }
+        CHECK(r.got[10].bytes == 901 && r.got[10].counter == 4 && r.got[10].hash == 0x55667788);
+        CHECK(r.got[11].bytes == 500 && r.got[11].counter == 5 && r.got[11].hash == 0);
+        // Every slot an array covered has the validity byte of its lap.
+        for (uint32_t c = 11; c < 16; ++c)
+            CHECK(r.slot(c)[62] == 0);
+        for (uint32_t c = 16; c < 20; ++c)
+            CHECK(r.slot(c)[62] == 1);
+    }
+    { // Enhanced layout, hash minis.
+        CqeRing r(EthernetCqeLayout::enhanced, EthernetCqeMiniFormat::hash);
+        r.plain(900, 0xaabbccdd);
+        r.array(3, 100);
+        CHECK(r.poll(64) && r.packets == 4);
+        for (unsigned k = 0; k < 3; ++k)
+            CHECK(r.got[1 + k].hash == (0xbeef0000u | (1 + k)) && r.got[1 + k].bytes == 100 + k &&
+                  r.got[1 + k].counter == 1 + k);
+    }
+    { // Enhanced layout refusals: no title yet, eight entries, above the
+        // limit, and a title that is itself an array.
+        CqeRing none(EthernetCqeLayout::enhanced, EthernetCqeMiniFormat::checksum);
+        none.array(3, 100);
+        CHECK(!none.poll(8) && none.refused == 1 && none.packets == 0);
+        CqeRing eight(EthernetCqeLayout::enhanced, EthernetCqeMiniFormat::checksum);
+        eight.plain(900, 1);
+        eight.array(8, 100);
+        CHECK(!eight.poll(8) && eight.refused == 1 && eight.packets == 1 && eight.consumer == 1);
+        EthernetCqeBlock b;
+        uint8_t title[64] = {}, slot[64] = {};
+        title[63] = uint8_t(ethernet_cqe_resp_send << 4);
+        slot[63] = 0x3c; // four entries
+        CHECK(!ethernet_cqe_enhanced_begin(b, title, slot, 3) && b.left == 0);
+        CHECK(ethernet_cqe_enhanced_begin(b, title, slot, 4) && b.left == 4 && b.titled && !b.title_behind);
+        b = EthernetCqeBlock{};
+        CHECK(!ethernet_cqe_enhanced_begin(b, slot, slot, 8) && !b.titled);
+        CHECK(!ethernet_cqe_enhanced_begin(b, title, nullptr, 8));
+    }
+    // An error completion in the stream stops it there, in either layout:
+    // what came before is delivered, and an error title gives error packets.
+    for (EthernetCqeLayout layout : {EthernetCqeLayout::basic, EthernetCqeLayout::enhanced}) {
+        CqeRing r(layout, EthernetCqeMiniFormat::checksum);
+        r.plain(900, 1);
+        if (layout == EthernetCqeLayout::basic)
+            r.basic(3, 100);
+        else
+            r.array(3, 100);
+        r.plain(0, 0, 14); // responder error
+        if (layout == EthernetCqeLayout::basic)
+            r.basic(2, 200);
+        else
+            r.array(2, 200);
+        CHECK(r.poll(2) && !r.poll(64) && r.packets == 4 && r.consumer == 4 && r.errors == 1 && r.blocks == 1);
+    }
+    {
+        CqeRing r(EthernetCqeLayout::enhanced, EthernetCqeMiniFormat::checksum);
+        r.plain(900, 1, 14);
+        r.block.title_behind = true; // as if a consumer had taken the error as a title
+        r.consumer = 1;
+        r.array(2, 100);
+        CHECK(!r.poll(8) && r.errors == 1 && r.packets == 0);
+    }
+}
+
+// A slot's bytes in a buffer of the owner's: frames land there, the head's
+// buffer can be given up for a fresh one, and the ring's own bytes are used
+// again once a slot has none.
+static void receive_ring_storage() {
+    static EthernetRxRing ring;
+    static uint8_t a[ethernet_rx_frame_limit + 1], b[ethernet_rx_frame_limit + 1], c[ethernet_rx_frame_limit + 1];
+    uint8_t frame[64];
+    for (unsigned i = 0; i < sizeof frame; ++i)
+        frame[i] = uint8_t(i + 1);
+    EthernetRxRing::View view;
+    // No buffer: nothing to give up.
+    CHECK(ring.push(frame, sizeof frame));
+    CHECK(ring.peek(view) && view.data != a);
+    CHECK(ring.exchange_head_storage(b) == nullptr);
+    ring.retire();
+    CHECK(ring.exchange_head_storage(b) == nullptr); // empty ring
+    ring.clear();
+    ring.set_storage(0, a);
+    CHECK(ring.storage(0) == a && ring.storage(1) == nullptr);
+    CHECK(ring.storage(ethernet_rx_ready_slots) == nullptr);
+    CHECK(ring.push(frame, sizeof frame));
+    CHECK(ring.peek(view) && view.data == a && view.bytes == sizeof frame);
+    CHECK(!memcmp(a, frame, sizeof frame));
+    CHECK(ring.exchange_head_storage(nullptr) == nullptr && ring.storage(0) == a);
+    CHECK(ring.exchange_head_storage(b) == a && ring.storage(0) == b);
+    CHECK(!memcmp(view.data, frame, sizeof frame)); // the bytes went with the buffer
+    // Put back: the head reads from it again.
+    CHECK(ring.exchange_head_storage(a) == b);
+    CHECK(ring.peek(view) && view.data == a);
+    ring.retire();
+    // A staged frame is built in the slot's buffer too.
+    ring.clear();
+    ring.set_storage(0, c);
+    EthernetRxRing::StageToken token;
+    uint8_t *tail = nullptr;
+    CHECK(ring.begin_stage(token, tail) && tail == c);
+    memcpy(tail, frame, sizeof frame);
+    CHECK(ring.commit_stage(token, sizeof frame, EthernetRxChecksum::none, 0, 0));
+    uint8_t out[64];
+    uint16_t bytes = 0;
+    CHECK(ring.take(out, sizeof out, bytes) && bytes == sizeof frame && !memcmp(out, frame, sizeof frame));
+    ring.set_storage(0, nullptr);
+    ring.clear();
+    CHECK(ring.push(frame, sizeof frame) && ring.peek(view) && view.data != c);
+}
+
 int main() {
+    send_wqe_gather();
+    send_map();
+    receive_ring_storage();
     vlan_receive();
     vlan_send();
     transport_domain();
@@ -3169,6 +3783,7 @@ int main() {
     tx_fifo_super_order();
     tx_fifo_super_release();
     tx_fifo_reserve_exact();
+    tx_fifo_room_for();
     tx_fifo_super_refusal();
     tx_fifo_superpacket();
     rx_ring();
@@ -3190,6 +3805,7 @@ int main() {
     callback_gate();
     callback_lifetime();
     multicast_delta();
+    cqe_compression();
     if (failures) {
         fprintf(stderr, "%d Ethernet queue check(s) failed\n", failures);
         return 1;

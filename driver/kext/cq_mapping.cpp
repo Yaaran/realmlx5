@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // The bound on how many completion queues a process may have mapped, and the
 // lease on a UAR page (declared in cq_mapping.hpp).
 #include "cq_mapping.hpp"

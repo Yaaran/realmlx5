@@ -55,7 +55,7 @@ static Fake *fake_of(io_service_t s) {
 
 /* Per-(service,key) read counts for the drift seam; cleared at every
  * enumeration so handles never carry counts between scenarios. */
-#define MAX_SEEN 64
+#define MAX_SEEN 128
 static struct {
     io_service_t svc;
     char key[64];
@@ -208,10 +208,58 @@ kern_return_t IOObjectRelease(io_object_t object) {
     return KERN_SUCCESS; /* fake services own nothing */
 }
 
+/* The machine's non-volatile variables, for `set --boot`: one entry, found by
+ * its path, holding a few named values as the real one returns them (data). */
+#define OPTIONS_ENTRY 0x7f000001u
+static struct {
+    char name[48], value[24];
+} g_options[4];
+
+static int option_slot(CFStringRef key, int make) {
+    char name[48];
+    if (!CFStringGetCString(key, name, sizeof name, kCFStringEncodingUTF8)) return -1;
+    int spare = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (!strcmp(g_options[i].name, name)) return i;
+        if (!g_options[i].name[0] && spare < 0) spare = i;
+    }
+    if (!make || spare < 0) return -1;
+    strcpy(g_options[spare].name, name);
+    return spare;
+}
+
+io_registry_entry_t IORegistryEntryFromPath(mach_port_t port, const io_string_t path) {
+    (void)port;
+    return !strcmp(path, "IODeviceTree:/options") ? OPTIONS_ENTRY : 0;
+}
+
+kern_return_t IORegistryEntrySetCFProperty(io_registry_entry_t entry, CFStringRef name, CFTypeRef value) {
+    if (entry != OPTIONS_ENTRY || CFGetTypeID(value) != CFStringGetTypeID()) return kIOReturnBadArgument;
+    if (CFEqual(name, CFSTR("IONVRAM-FORCESYNCNOW-PROPERTY"))) return KERN_SUCCESS;
+    if (CFEqual(name, CFSTR("IONVRAM-DELETE-PROPERTY"))) {
+        const int slot = option_slot((CFStringRef)value, 0);
+        if (slot < 0) return kIOReturnNotFound;
+        g_options[slot].name[0] = 0;
+        return KERN_SUCCESS;
+    }
+    const int slot = option_slot(name, 1);
+    if (slot < 0) return kIOReturnNoSpace;
+    return CFStringGetCString((CFStringRef)value, g_options[slot].value, sizeof g_options[slot].value,
+                              kCFStringEncodingUTF8)
+               ? KERN_SUCCESS
+               : kIOReturnBadArgument;
+}
+
 CFTypeRef IORegistryEntryCreateCFProperty(io_service_t entry, CFStringRef key, CFAllocatorRef allocator,
                                           IOOptionBits options) {
     (void)allocator;
     (void)options;
+    if (entry == OPTIONS_ENTRY) {
+        const int slot = option_slot(key, 0);
+        return slot < 0 ? NULL
+                        : CFDataCreate(kCFAllocatorDefault, (const UInt8 *)g_options[slot].value,
+                                       (CFIndex)strlen(g_options[slot].value));
+    }
     Fake *f = fake_of(entry);
     char name[128];
     if (!f || !CFStringGetCString(key, name, sizeof name, kCFStringEncodingUTF8)) return NULL;
