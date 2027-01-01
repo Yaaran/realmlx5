@@ -10,10 +10,13 @@ realmlx5 started from the [MCDMA](https://github.com/ashhart/MCDMA) driver by As
 
 - [Overview](#overview)
 - [Features](#features)
+- [Architecture](#architecture)
 - [The `realmlx5` tool](#the-realmlx5-tool)
+- [Every program and script](#every-program-and-script)
 - [Installing](#installing)
 - [Installing in a virtual machine](#installing-in-a-virtual-machine)
 - [Configuration and settings](#configuration-and-settings)
+- [Releases](#releases)
 - [What has been run](#what-has-been-run)
 - [Limits and known bugs](#limits-and-known-bugs)
 - [Building from source](#building-from-source)
@@ -117,6 +120,112 @@ A Linux guest on a virtual function uses Linux's own mlx5 driver. This repositor
 - **Quarantine.** When the driver can no longer say what the card holds, it stops sending the card anything and releases nothing, so a card in an unknown state cannot write into memory that has been given back.
 - **Recovery without a restart.** `realmlx5 recover enN` resets one function and starts it again; the other port keeps running.
 
+## Architecture
+
+This is the short form. [architecture.md](docs/architecture.md) is the full account, with what was checked on hardware for each part.
+
+```mermaid
+flowchart TB
+  subgraph user [Processes]
+    app[Verbs application]
+    pmd[Poll-mode driver: DPDK, TRex]
+    tool[realmlx5 tool]
+    prov[Verbs provider<br/>librealmlx5-rdmav34.so]
+    devx[lib/devx and lib/dr]
+    app --> prov
+    pmd --> devx
+  end
+  subgraph kernel [macOS kernel]
+    stack[Network stack<br/>enN service]
+    family[Apple IORDMAFamily]
+    subgraph kext [RealMLX5CX5Native.kext]
+      eth[Ethernet controller<br/>and engine]
+      ap[Apple provider<br/>verbs callbacks]
+      uc[User client<br/>command channel]
+      hca[HCA: objects, queues,<br/>steering, SR-IOV switch]
+      tr[Command transport<br/>and firmware pages]
+      eth --> hca
+      ap --> hca
+      uc --> hca
+      hca --> tr
+    end
+    stack <--> eth
+    family <--> ap
+  end
+  prov -- ibv calls --> family
+  prov -. mapped queues and doorbells .-> card
+  devx --> uc
+  tool --> uc
+  tr --> card[(ConnectX function<br/>BAR 0, DMA through the IOMMU)]
+```
+
+### The parts
+
+| Part | Source | What it does |
+|---|---|---|
+| Driver object | `driver/kext/RealMLX5CX5Native.cpp` | One instance per PCI function. Matches the card, starts it, owns its interrupts, holds the settings and publishes the registry properties. Also makes and removes virtual functions |
+| Command transport | `driver/kext/kernel_transport.cpp` | The card's command queue: sends firmware commands, waits for answers, gives the card the memory pages it asks for and takes them back |
+| HCA | `driver/kext/kernel_hca.cpp`, `driver/common/cx5_protocol.*` | Everything built from firmware commands: event and completion queues, queue pairs, memory keys, Ethernet queues, flow tables, the embedded switch for virtual functions |
+| Ethernet controller | `driver/kext/ethernet_controller.cpp`, `rdma_network.cpp`, `driver/common/cx5_ethernet*.cpp` | Registers the port with macOS as `IOEthernetController` and `IOEthernetInterface`, and runs the send and receive paths |
+| Apple provider | `driver/kext/apple_provider.cpp`, `apple_data_verbs.cpp`, `apple_registration.cpp` | Registers an RDMA device with Apple's `IORDMAFamily` and supplies the callbacks the family calls for each verb |
+| Memory registration | `driver/kext/apple_umem.cpp`, `registered_memory.cpp` | Wires a process's memory, maps it for the card through the IOMMU and programs the memory key; on-demand paging |
+| User client | `driver/kext/RealMLX5UserClient.cpp`, `driver/common/cx5_user_command.hpp` | The command channel: a process's own firmware commands, checked against a list, with every object recorded and destroyed when the connection closes |
+| Verbs provider | `driver/provider/user_provider.c` | The userspace half of verbs: posts to mapped queues, rings doorbells, reads completions |
+| Shared layouts | `driver/abi/` | The C headers both halves compile: where the queues, doorbell record and capability block sit in each mapped buffer |
+| DevX and steering libraries | `lib/devx`, `lib/dr` | What a port of DPDK's mlx5 driver links: DevX calls over the command channel, and rdma-core's software steering over that |
+
+### Starting a function
+
+1. macOS matches the extension to the card by PCI id. The driver takes it only when its personality is enabled and macOS is version 27; otherwise the card goes to Apple's Ethernet driver.
+2. The PCIe maximum payload size is raised along the path where every device supports it.
+3. The command transport brings the firmware up and gives it the pages it asks for.
+4. The driver asks macOS for interrupt vectors: three or more on a Mac, whatever it is given elsewhere. It creates the event queues on them.
+5. The Apple provider registers the RDMA device with `IORDMAFamily`, and the Ethernet controller registers the interface. macOS names it `enN` and binds the RDMA device to the same interface.
+6. macOS enables the interface when its service is configured, and the Ethernet engine starts.
+
+### Interrupts and event queues
+
+| Vectors the function has | Vector 0 | Vector 1 | Vector 2 and up |
+|---|---|---|---|
+| Three or more (a Mac) | Commands, page requests, Ethernet's first event queue | Ethernet's second | RDMA completion events on one; a receive channel on each of the rest |
+| Two | Commands, page requests, Ethernet's first, RDMA completion events | Ethernet's second | |
+| One (a guest on Apple's virtual machine service) | Everything | | |
+
+### The data paths
+
+**Ethernet.** The stack hands a frame to the driver on the sending thread, which posts it to a send queue chosen by the flow's hash and rings the doorbell itself (direct sending). Received frames arrive on receive queues spread by the card (RSS); each receive worker has its own vector, event queue and thread (a channel), merges TCP segments, and hands the stack large frames in the buffer they arrived in.
+
+**RDMA, by the process (the default).** The kernel creates a queue pair and maps its buffer and a page of the card's registers into the process. The provider then writes send requests and rings the doorbell without a system call, and reads completions from the mapped completion queue. The kernel verifies what the process reports.
+
+**RDMA, by the kernel.** With `REALMLX5_USER_POST=0` each post and poll is a call into the kernel, which validates every scatter entry against its memory region.
+
+**Memory.** Registering memory wires the pages, maps them for the card through the platform's IOMMU and programs a memory key with the largest page size that fits. Behind Thunderbolt each function has a window of about 2 GiB of device addresses, which is what limits pinned registrations. A paged registration maps nothing until the card reports a fault.
+
+**Command channel.** A process sends its own firmware commands through an IOKit user client. The kernel passes only the opcodes on its list, writes the process's identity into each, records every object made and destroys what is left when the connection closes.
+
+### Virtual functions
+
+macOS makes no PCI device for a virtual function, so the driver does the work an operating system would:
+
+1. It builds the card's forwarding table (one table, entries by destination address) and enters the port's own traffic first.
+2. It enables each function in firmware and in the card's SR-IOV capability.
+3. It gives macOS's PCI family a record for each function, so the family builds a device with memory and an IOMMU stream of its own.
+4. Each device is named for its owner. A function for the host is matched by this driver's second personality; one for a guest is left to the driver that passes it through; a reserved one is held by nothing.
+5. It supplies each function's firmware pages through the physical function, and takes them back when the function goes.
+
+The record's layout is private to a macOS build, so this part refuses builds it does not know.
+
+### In a guest
+
+The guest sees a PCI function with no MSI-X and an IOMMU that belongs to the machine. The driver waits for the guest's IOMMU driver, maps memory through it in pieces that driver accepts, takes MSI, and shares what interrupts it has as in the table above. It never resets the function from inside the guest.
+
+### Safety rules the driver keeps
+
+- **Quarantine.** When a command gets no answer or the driver's own tables disagree, the port is quarantined: nothing more is sent to the card and nothing is released, so the card cannot write into memory that was given back.
+- **Ownership.** Every object a process makes is recorded. When the process exits, whatever it left is destroyed or kept as an orphan until it can be.
+- **Isolation.** A process cannot name another process's objects, another function of the card, or raw device addresses.
+- **Build check.** Apple's RDMA family has no public interface for a third-party device, so the driver reads its structures at fixed offsets. Builds on which those were compared are listed in `driver/abi/apple_build_ids.h`.
+
 ## The `realmlx5` tool
 
 One command, installed in `/usr/local/bin` with a manual page (`man realmlx5`) and zsh completion. Reading needs an administrator's account; changing needs root. Changes last until the driver next starts: nothing is stored on the card.
@@ -187,18 +296,80 @@ One command, installed in `/usr/local/bin` with a manual page (`man realmlx5`) a
 | `realmlx5 set [--interface enN] [KEY VALUE]` | The driver's [runtime settings](#runtime-settings) |
 | `realmlx5 set --boot [KEY [VALUE\|default]]` | The [boot settings](#boot-settings) |
 
-### Other programs
+## Every program and script
 
-These are built in `build/` from a source checkout and are not installed by the package.
+Only the `realmlx5` tool, the provider and the libraries are installed by the package. Everything else here is used from a source checkout.
 
-| Program | Purpose |
+### Build and packaging (`tools/`)
+
+| File | What it does |
 |---|---|
-| `cx5-native-check` | The program behind `realmlx5 check` |
-| `native-verbs-peer`, `verbs-peer` (Linux) | The two ends of the byte-verifying transfer check |
-| `realmlx5-bw` | Sustained RDMA throughput between a Mac and a Linux peer |
-| `validation/runners/*.py` | The cross-host runners that drive those over SSH |
-| `tools/compare-apple-build.py` | Compares Apple's RDMA family between two macOS builds before a build is listed as audited |
-| `tools/kpicheck.py` | Checks the extension's imports against the kernel's export lists |
+| `build.py` | `test` runs the offline tests, `native` builds everything. `--debug` makes a debug build; `--no-sriov` builds without the virtual-function code, to tell a fault apart |
+| `kext_bundle.py` | Links the kernel extension's objects into its bundle and writes its `Info.plist`. Called by the build. The bundle it writes is disabled |
+| `candidate.sh` | Makes the enabled, ad-hoc signed copy in `local/install/` and writes `manifest.json`. Keeps an earlier candidate. Installs nothing |
+| `install-native.sh` | `--check` inspects the candidate; `--install` installs the extension, provider, configuration and tool, keeping the previous installation |
+| `make-pkg.sh` | Builds the installer package from the candidate. Installs nothing |
+| `release.sh` | Configure, build, test, candidate and package in one command |
+| `kpicheck.py` | Fails when the extension imports a kernel symbol that none of its declared libraries exports |
+| `compare-apple-build.py` | Compares Apple's RDMA and PCI families between two macOS builds, before a build is added to the audited list |
+| `help_embed.py` | Turns `realmlx5-help.txt` into the text `realmlx5 help` prints and the manual page |
+| `source-revision.cmake` | Writes the source revision into the build |
+| `format.sh`, `lint.sh`, `lint-known.txt` | The project's formatting and static checks |
+| `comment-gap.py` | Counts functions with no comment |
+| `_realmlx5` | The tool's zsh completion |
+
+### The tool's sources (`tools/`)
+
+| File | What it is |
+|---|---|
+| `realmlx5.c` | The tool |
+| `realmlx5_set.c` | `realmlx5 set` |
+| `realmlx5_sriov_report.c` | The conclusions of `realmlx5 sriov` |
+| `bondcfg.c` | `realmlx5 bond` |
+| `lib/dr/tools/hairpin.c` | `realmlx5 hairpin` |
+| `realmlx5-help.txt` | The command list, the one source of `realmlx5 help` and `man realmlx5` |
+
+### Checks on hardware (`validation/`)
+
+Each is a program that needs an installed driver and, where it says so, a Linux peer.
+
+| Program | What it checks |
+|---|---|
+| `mac/cx5_native_check.c` | That Apple's RDMA library sees the card; the program behind `realmlx5 check` |
+| `verbs_peer.c` | One side of the byte-verifying transfer. The same source builds on the Mac (`native-verbs-peer`) and on Linux (`verbs-peer`) |
+| `mac/user_queue_check.c` | That a process can map its queues. No traffic |
+| `mac/cq_map_check.c` | The read-only mapping of a completion queue. No traffic |
+| `mac/object_limit_check.c` | How many completion queues, queue pairs and memory regions one context may make |
+| `mac/qp_isolation_check.c` | That one process cannot reach another's queue pair by its number |
+| `mac/lifecycle_client.c`, `linux/lifecycle_peer.c` | A client killed at random points of a queue pair's life, and its responder |
+| `mac/verbs_extras_check.c` | Sends and receives with no buffer, `ibv_query_qp`, async events, the error state |
+| `mac/verbs_window_check.c` | Large requests, memory windows of both kinds, re-registration |
+| `mac/verbs_raw_check.c` | A queue pair driven directly, the way an mlx5 "direct verbs" program drives it |
+| `mac/verbs_wait_check.c` | A completion channel waited on with `poll` |
+| `mac/verbs_uc_check.c` | Unreliable connected queue pairs, used as MLX's JACCL uses them |
+| `mac/verbs_ud_check.c` | Unreliable datagrams and multicast, both ways |
+| `mac/verbs_xrc_check.c` | XRC, both ways |
+| `mac/verbs_dc_check.c` | DC, both ways |
+| `mac/verbs_devx_move_check.c` | A verbs queue pair moved with the card's own commands, as UCX does |
+| `mac/devx_check.c` | A process's command channel |
+| `mac/devx_frame.c` | Ethernet frames sent from a process's own send queue |
+| `linux/corrupt_udp.c` | Sends UDP with a wrong checksum, for the receive-checksum check |
+| `bandwidth/realmlx5_bw.c` | Sustained RDMA throughput with sampled data verification (`realmlx5-bw`) |
+
+### Runners (`validation/`)
+
+| Script | What it does |
+|---|---|
+| `runners/native_cross_host.py` | The four-way byte-verifying check between a Mac and a Linux peer, and the latency measurement |
+| `runners/latency_summary.py` | Median, p95, p99 and maximum of a latency run |
+| `runners/lifecycle_torture.py` | Thousands of killed-client cycles. Its abort mode belongs on Linux: on a Mac each abort raises a crash dialog |
+| `runners/ethernet-neighbors.py` | Verifies the two endpoints' neighbour entries |
+| `bandwidth/run_bw.py` | A throughput sweep, relaying the two ends' control messages over SSH |
+| `bandwidth/bw_summary.py` | Summarises those runs into a table |
+
+### Offline tests (`tests/`)
+
+`cmake --build build --target check` runs 48 tests that need no hardware: the protocol encoders against Linux's layouts, the queue and completion logic, the Ethernet paths, the virtual-function planning, the command transport's lifetime rules, and the Python runners themselves.
 
 ## Installing
 
@@ -382,7 +553,40 @@ The setting only decides what exists after the next start. Once the system is up
 | `realmlx5 set --interface enN --queues` | One sample of the receive, send and worker counters |
 | `realmlx5 set --interface enN --rx-prep` | One sample of receive work and timings |
 
-The tool accepts a few more keys that are for tests and experiments. They are listed in `tools/realmlx5_set.c`, and [ethernet-queue-scaling.md](docs/ethernet-queue-scaling.md) explains the ones that matter for tuning. A production build refuses the test-only ones.
+**More tuning**
+
+| Key | Values | Meaning |
+|---|---|---|
+| `RealMLX5EthProfileQueues` | 8, 16 | The performance profile's size: that many receive queues, send queues and receive workers. Taken at the profile's next start |
+| `RealMLX5KernelBlueFlameBytes` | 0, 64, 128 | The form of the kernel's own BlueFlame write. `0` chooses by the processor |
+| `RealMLX5EthRxOutOfBufferRead` | 1 | Asks the card how many packets it dropped for want of a posted receive buffer, and publishes the answer |
+| `RealMLX5EthRxTicketRounds`, `RealMLX5EthRxWakePending` | numbers | Receive worker scheduling; see [ethernet-queue-scaling.md](docs/ethernet-queue-scaling.md) |
+| `RealMLX5EthTxNoCopyMapMegabytes` | | No longer used |
+
+**Staged bring-up (a port macOS does not manage)**
+
+A port that is an ordinary network service is started by macOS, and on it only the settings above are writable. These keys belong to the manual, stage-by-stage bring-up used to qualify the Ethernet path. [ethernet-offload.md](docs/ethernet-offload.md) and [ethernet-queue-scaling.md](docs/ethernet-queue-scaling.md) describe each stage.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `RealMLX5EthernetStage` | `off`, `probe`, `queues`, `rx-test`, `frame-test`, `ip` | How far the Ethernet path is brought up. It starts off and is admitted one stage at a time |
+| `RealMLX5EthRun`, `RealMLX5EthSequence`, `RealMLX5EthFrameBytes`, `RealMLX5EthFrameCount`, `RealMLX5EthPeerMac` | | Parameters of the receive and frame test stages |
+| `RealMLX5EthIPv6` | 0, 1 | Whether the IPv6 steering rules are made at the `ip` stage |
+| `RealMLX5EthRss`, `RealMLX5EthTss` | 0, 1 | The earlier on/off form of the receive and send queue counts |
+| `RealMLX5EthLro`, `RealMLX5EthLroGeneral`, `RealMLX5EthLroSoftware` | 0, 1 | Receive merging: the isolated experiment, the card's merging for all IPv4 TCP, and the driver's own |
+| `RealMLX5EthLroExperimental`, `RealMLX5EthLroRawKpi`, `RealMLX5EthLroLocal`, `RealMLX5EthLroPeer`, `RealMLX5EthLroPort`, `RealMLX5EthLroPeerPort` | | The one connection (addresses and ports) the isolated merging experiment applies to |
+| `RealMLX5EthRxPrepareMode` | 0 to 3 | Experimental: bit 0 times receive work, bit 1 spreads buffer preparation |
+
+**Debug builds only**
+
+A production build's tool refuses these and its driver answers unsupported.
+
+| Key | Meaning |
+|---|---|
+| `RealMLX5SriovRaw`, `realmlx5 sriov raw` | One command sent to the card as the driver |
+| `RealMLX5SriovProbeTest` | The first hardware test of virtual functions |
+| `RealMLX5EthTxNoCopyPieces` (1 to 40), `RealMLX5EthTxNoCopySingleMin` (bytes) | The most pieces a copy-free send carries, and the least payload that goes by pieces |
+| `RealMLX5EthLroTestFaultOnce` | Makes one receive-merging fault, to test the handling |
 
 #### On-demand paging
 
@@ -428,6 +632,41 @@ Read by the verbs provider from the environment, then from `~/.config/realmlx5.c
 | `RealMLX5CompletionEvents`, `RealMLX5CompletionShared` | Whether completion channels work, and whether their events share Ethernet's interrupt |
 | `RealMLX5EthernetRefusal` | Why Ethernet could not start, when it could not |
 | `RealMLX5SriovStatus`, `RealMLX5SriovAtStartResult` | What the last virtual-function request did |
+
+## Releases
+
+Two have been published. There was no 1.0rc1: the version after 1.0rc is 1.0rc2.
+
+### 1.0rc (2026-12-27)
+
+The first release: the driver on a Mac's physical functions.
+
+| Area | What it has |
+|---|---|
+| Ethernet | Each port a macOS network service: checksum and segmentation offload, receive-side scaling and transmit scaling by flow, receive merging, VLANs, MTU up to 9000 with a change while in use, speed, autonegotiation and error correction, pause and priority flow control, wake on LAN |
+| Link aggregation | A bond over the two ports with the firmware aggregate following it and one RDMA device for the pair; off in the build |
+| RDMA | RC, UC, UD, XRC and DC queue pairs; posting by the kernel, by the process and with BlueFlame; shared receive queues; memory windows; atomics; completion channels with a pollable descriptor; async events; multicast; connection-establishment options; 128-byte completion entries |
+| Memory | Pinned registrations up to the IOMMU window, long page lists, and on-demand paging with its budget, read-ahead and table limit |
+| Command channel | A process's own firmware commands, queues, doorbell page, receive and transmit steering, counters and events; `lib/devx` and `lib/dr` |
+| Recovery | Quarantine, `realmlx5 recover` of one function, and automatic recovery on request |
+| Counters | Interface counters credited with traffic that bypasses the system; PCIe counters; `realmlx5 stats` |
+| Tool | `show`, `reg`, `pause`, `pfc`, `prio`, `ets`, `speed`, `autoneg`, `fec`, `link`, `cc`, `dcqcn`, `pin`, `odp`, `wol`, `recover`, `set`, `stats`, `bond`, `check`, `hairpin` |
+| Packaging | The installer package with its uninstaller, and the install script |
+| macOS builds | Any macOS 27 build; `26A5425a`, `26A428`, `26A434`, `26B5101f`, `26B131`, `26C62` and `26C91` audited |
+
+### 1.0rc2 (2027-01-01)
+
+Everything in 1.0rc, and:
+
+| Area | What is new |
+|---|---|
+| Virtual functions | `realmlx5 sriov create`, `remove`, `list`, `mac`, `link`, `vlan`, `spoofcheck`, `rate`; up to six on the first port, for the host, a guest or reserved; made at start from `RealMLX5SriovAtStart`; the port's MTU changeable while they exist |
+| The driver on a virtual function | The same driver runs one of its own card's virtual functions on the host as another interface |
+| The driver in a guest | The same driver in a macOS virtual machine, behind the machine's IOMMU, on MSI, with one, two or three interrupts; completion channels in each case; a function can be taken from a running guest and given back |
+| Ethernet | Receive channels and direct sending as the defaults; copy-free receive for large frames; copy-free send where there is no IOMMU; per-queue send locks; receive completion compression on request; up to 16 queues and workers in the performance profile; interrupt moderation on request |
+| RDMA bookkeeping | `realmlx5 rdma`, `rdma qp` and `rdma procs`; the interface's counters levelled with the wire ten times a second |
+| Tool | Installed in `/usr/local/bin` with a manual page and zsh completion; `help`, `version`, `ports`, `caps`, and `sriov` with no further word as a read-only report |
+| Builds | Production and debug builds; the extension is now `org.pancakes.realmlx5`; SPDX identifiers on the driver's and tools' sources; imports checked against the kernel's export lists |
 
 ## What has been run
 
