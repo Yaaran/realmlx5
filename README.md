@@ -9,6 +9,7 @@ realmlx5 started from the [MCDMA](https://github.com/ashhart/MCDMA) driver by As
 ## Contents
 
 - [Overview](#overview)
+- [Motivation](#motivation)
 - [Features](#features)
 - [Architecture](#architecture)
 - [The `realmlx5` tool](#the-realmlx5-tool)
@@ -41,6 +42,44 @@ The same driver runs in three places, and chooses what to do from what it finds:
 - **In a macOS virtual machine**, on a function passed through to the guest. Passing a function to a virtual machine needs software that is not part of this repository.
 
 [architecture.md](docs/architecture.md) describes how each part works and what was checked on hardware.
+
+## Motivation
+
+A ConnectX card in a Thunderbolt enclosure puts a 100 Gb/s RoCE port on an Apple Silicon Mac, which is what it takes to put a Mac on the same RDMA fabric as Linux machines. Two things existed before this project, and neither was enough.
+
+### Apple's built-in driver
+
+macOS ships a driver for these cards, `AppleEthernetMLX5`. It makes each port a network interface. As far as this project has seen, that is all it does with the card:
+
+- **No RDMA.** macOS has an RDMA stack (`IORDMAFamily` and `librdma`), but Apple connects it only to its own RDMA over Thunderbolt between Macs. The ConnectX card, which is an RDMA card first, is not given to it: the RDMA devices macOS lists are the Thunderbolt ones.
+- **No access for programs.** A poll-mode driver such as DPDK's needs to send the card commands and own queues and flow rules. Apple's driver offers no such interface.
+- **No virtual functions.** The card can present itself as several PCI functions, so that virtual machines each get a real one. Apple's driver does not enable them, and macOS has no notion of them.
+- **Little control of the card.** macOS has no command for the card's priority flow control, traffic classes, RoCE congestion control, per-queue counters or registers.
+
+The card's hardware is the same one a Linux server uses for all of this. On a Mac, with Apple's driver, it is an Ethernet port.
+
+### MCDMA
+
+[MCDMA](https://github.com/ashhart/MCDMA), by Ash Hart, proved the hard part: that a third-party kernel extension can take the card from Apple's driver and register it with Apple's own RDMA stack, so that programs use Apple's `librdma` with no substitute library, and that data then moves correctly, verified byte for byte, between a Mac and a Linux peer. It also showed that a process can post to its own queues from userspace on macOS. realmlx5 began from that driver and would not exist without it.
+
+MCDMA was built for one purpose, moving tensors between a Mac and a Linux machine for inference, and its driver covered what that needed. At the commit this project started from (by its own comparison page):
+
+| Area | MCDMA at that commit |
+|---|---|
+| Networking | Its `mcrdmaN` interfaces gave RDMA an address and carried no ordinary TCP/IP: a Mac needed another connection for everything else |
+| Queue pair types | Reliable connected only. No shared receive queues, UC, UD, XRC or DC |
+| Operations | Write, read and send. No atomics |
+| Completions | Queues of at most 31 entries, every request signalled, polling only: no completion channel and no async events |
+| Memory | Pinned registrations only, within the IOMMU window |
+| Programs with their own queues | No command channel |
+| Virtual functions and guests | None |
+| macOS builds | Refused any build it had not been checked on |
+
+Its own documentation said the provider was not yet a general-purpose verbs implementation.
+
+### What realmlx5 set out to do
+
+Make the card on a Mac what it is on Linux: one driver under which the port is an ordinary network service *and* a complete RDMA device *and* something a program or a virtual machine can be given, so that UCX, DPDK, NCCL, Open MPI and software like them can be ported to macOS by porting the software, not by writing a driver. Each row of the table above is a section of [Features](#features) below.
 
 ## Features
 
@@ -278,7 +317,7 @@ One command, installed in `/usr/local/bin` with a manual page (`man realmlx5`) a
 |---|---|
 | `realmlx5 sriov [enN]` | Whether a port could have virtual functions. Reads only |
 | `realmlx5 sriov list` | The ones made: number, PCI function, owner, address, port state |
-| `realmlx5 sriov create enN COUNT [OWNER...] [vectors=N]` | Make 1 to 6. `OWNER` is `host`, `guest` or `reserved`, one for each; the last repeats |
+| `realmlx5 sriov create enN COUNT [OWNER...] [vectors=N]` | Make 1 to 6. `OWNER` is `host`, `guest` or `reserved`, one for each; the last repeats, and it is `host` when none is given. `vectors=N`: interrupt vectors each asks for, 2 to 8 (3 unless set), or 0 for polled queues only |
 | `realmlx5 sriov remove enN` | Take them all away |
 | `realmlx5 sriov mac enN VF aa:bb:cc:dd:ee:ff` | A function's address. Its driver reads it at its next start |
 | `realmlx5 sriov link enN VF up\|down\|auto` | Its port in the card's switch; `auto` follows the wire |
@@ -526,7 +565,7 @@ The setting only decides what exists after the next start. Once the system is up
 | `RealMLX5EthRxLoanPieceBytes` | bytes (default 16384) | The largest piece of such a frame |
 | `RealMLX5EthRxCqPeriodMicroseconds`, `RealMLX5EthRxCqCount` | 0 to 4095, 0 to 65535 (default 0) | Interrupt moderation for receive: an event after N microseconds or N completions |
 | `RealMLX5EthLroHardware` | 0, 1 (default 0) | The card merges received TCP segments itself, beside the driver's own merging |
-| `RealMLX5EthCqeCompression` | 0, 1, 2 | Compressed receive completions: none, the layout the card prefers, the basic layout |
+| `RealMLX5EthCqeCompression` | 0, 1, 2 (default 2) | Compressed receive completions: none, the layout the card prefers, the basic layout. Taken when the interface next goes down and up |
 
 **Ethernet send**
 
@@ -560,7 +599,8 @@ The setting only decides what exists after the next start. Once the system is up
 | `RealMLX5EthProfileQueues` | 8, 16 | The performance profile's size: that many receive queues, send queues and receive workers. Taken at the profile's next start |
 | `RealMLX5KernelBlueFlameBytes` | 0, 64, 128 | The form of the kernel's own BlueFlame write. `0` chooses by the processor |
 | `RealMLX5EthRxOutOfBufferRead` | 1 | Asks the card how many packets it dropped for want of a posted receive buffer, and publishes the answer |
-| `RealMLX5EthRxTicketRounds`, `RealMLX5EthRxWakePending` | numbers | Receive worker scheduling; see [ethernet-queue-scaling.md](docs/ethernet-queue-scaling.md) |
+| `RealMLX5EthRxTicketRounds` | 1 to 64 | Receive worker scheduling, for experiments; it has no description beyond the source |
+| `RealMLX5EthRxWakePending` | 0, 1 | Receive worker scheduling, for experiments; it has no description beyond the source |
 | `RealMLX5EthTxNoCopyMapMegabytes` | | No longer used |
 
 **Staged bring-up (a port macOS does not manage)**
@@ -608,9 +648,9 @@ Read by the verbs provider from the environment, then from `~/.config/realmlx5.c
 | Name | Values | Meaning |
 |---|---|---|
 | `REALMLX5_USER_POST` | `1` (default), `0` | The process posts to its own queues, or the kernel posts. Inline data, atomics, UD, XRC and DC need `1` |
-| `REALMLX5_CQ_MAP` | `0`, `1`, `2` | Completions: polled by the kernel; observed by the process to skip empty polls; reported early by the process with a kernel-verified mirror |
-| `REALMLX5_USER_BF` | `64`, `128`, `64s`, `db` | The BlueFlame arm. Needs direct posting |
-| `REALMLX5_UC_HOLD` | N | Gives every unreliable connected queue pair N receives of the library's own, so a message that arrives before the application's receive is kept |
+| `REALMLX5_CQ_MAP` | `0`, `1` (default), `2` | Completions: polled by the kernel; observed by the process to skip empty polls; reported early by the process with a kernel-verified mirror |
+| `REALMLX5_USER_BF` | `0` (default), `64`, `128`, `64s`, `db` | The BlueFlame arm; `0` is off. Needs direct posting |
+| `REALMLX5_UC_HOLD` | 1 to 1024 (not set: off) | Gives every unreliable connected queue pair N receives of the library's own, so a message that arrives before the application's receive is kept |
 | `REALMLX5_UC_HOLD_BYTES` | bytes (default 524288) | The size of each such buffer |
 | `REALMLX5_UC_HOLD_CREDIT` | `1` (default), `0` | Whether a sender waits for the other end to report buffers free |
 | `REALMLX5_QUIET` | `1` | Stops the library's lines on standard error that say which path a queue took |
@@ -663,7 +703,7 @@ Everything in 1.0rc, and:
 | Virtual functions | `realmlx5 sriov create`, `remove`, `list`, `mac`, `link`, `vlan`, `spoofcheck`, `rate`; up to six on the first port, for the host, a guest or reserved; made at start from `RealMLX5SriovAtStart`; the port's MTU changeable while they exist |
 | The driver on a virtual function | The same driver runs one of its own card's virtual functions on the host as another interface |
 | The driver in a guest | The same driver in a macOS virtual machine, behind the machine's IOMMU, on MSI, with one, two or three interrupts; completion channels in each case; a function can be taken from a running guest and given back |
-| Ethernet | Receive channels and direct sending as the defaults; copy-free receive for large frames; copy-free send where there is no IOMMU; per-queue send locks; receive completion compression on request; up to 16 queues and workers in the performance profile; interrupt moderation on request |
+| Ethernet | Receive channels and direct sending as the defaults; copy-free receive for large frames; copy-free send where there is no IOMMU; per-queue send locks; compressed receive completions, in the basic layout at start and the enhanced layout on request; up to 16 queues and workers in the performance profile; interrupt moderation on request |
 | RDMA bookkeeping | `realmlx5 rdma`, `rdma qp` and `rdma procs`; the interface's counters levelled with the wire ten times a second |
 | Tool | Installed in `/usr/local/bin` with a manual page and zsh completion; `help`, `version`, `ports`, `caps`, and `sriov` with no further word as a read-only report |
 | Builds | Production and debug builds; the extension is now `org.pancakes.realmlx5`; SPDX identifiers on the driver's and tools' sources; imports checked against the kernel's export lists |
@@ -697,7 +737,7 @@ The conditions of the host figures are in [architecture.md](docs/architecture.md
 
 ## Limits and known bugs
 
-- **Installation on a Mac with no earlier realmlx5** has not been checked for the current package or script.
+- **Installation on a Mac with no earlier realmlx5.** The 1.0rc package was run once on such a Mac (2026-12-27) and passed the byte-verified checks on both ports. The 1.0rc2 package and the install script have not had that check.
 - **Pinned registrations** are limited by the Thunderbolt function's IOMMU window, about 2 GiB of device addresses per port. On-demand paging is the way to register more.
 - **Sleep, wake and unplugging** were run a few times on the lab Mac. RDMA queues do not survive a sleep. Shut programs down before disconnecting.
 - **`realmlx5 sriov rate` stops the function sending.** Do not use it until the cause is found.
